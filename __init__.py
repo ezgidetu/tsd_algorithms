@@ -1,0 +1,14 @@
+def __get_version():
+    import os.path
+    version_filename = os.path.join(os.path.dirname(__file__), 'VERSION')
+    with open(version_filename) as version_file:
+        version = version_file.read().strip()
+    return version
+
+
+__version__ = __get_version()
+
+import tomosipo.torch_support
+
+#from .mirt import mirt
+from .tddip import tddip
