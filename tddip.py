@@ -1,7 +1,7 @@
 
 # This file contains code adopted and modified from:
 # Source: https://github.com/jaejun-yoo/TDDIP/
-# Original file: models/basicnet.py
+# Original file: models/solver.py
 # License: Creative Commons BY-NC 4.0 License 
 
 import os
