@@ -1,104 +1,236 @@
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib import animation
-from IPython.display import HTML
+from IPython.display import HTML, Image, display
 import imageio
 
-def overlay_frames(x, recon, scale=None, interval=200, cmap=None):
-    """
-    Create an overlay animation comparing ground truth and reconstruction frames.
+def animate_volume(volume, axis='z', index=None, cmap='viridis', interval=200, save_path=None, fps=5):
+    axis = axis.lower()
+    assert axis in ('z', 'y', 'x'), "Axis must be 'z', 'y', or 'x'"
+    axis_map = {'z': 0, 'y': 1, 'x': 2}
+    ax_idx = axis_map[axis]
+    index = index if index is not None else volume.shape[ax_idx] // 2
 
-    Args:
-        x: Ground truth array of shape (..., H, W, K_gt)
-        recon: Reconstruction array of shape (1, C, H, W, K_rec) or (H, W, K_rec)
-        scale: int, factor by which ground truth frames exceed recon frames in time dimension.
-               If None, computed as x.shape[-1] // recon.shape[-1].
-        interval: ms between frames
-        cmap: Not used. Included for signature compatibility.
+    # Define how to slice
+    def get_slice(frame):
+        if axis == 'z':
+            return volume[index, :, :, frame]
+        elif axis == 'y':
+            return volume[:, index, :, frame]
+        elif axis == 'x':
+            return volume[:, :, index, frame]
 
-    Returns:
-        IPython.display.HTML object containing the animation.
+    fig, ax = plt.subplots()
+    slice_0 = get_slice(0)
+    im = ax.imshow(slice_0, cmap=cmap, vmin=volume.min(), vmax=volume.max())
+    ax.set_title(f"Frame 0 @ {axis}={index}")
+    ax.axis("off")
+
+    def update(frame):
+        im.set_data(get_slice(frame))
+        ax.set_title(f"Frame {frame} @ {axis}={index}")
+        return [im]
+
+    ani = animation.FuncAnimation(fig, update, frames=volume.shape[-1], interval=interval, blit=True)
+    if save_path:
+        ani.save(save_path, writer='ffmpeg', fps=fps)
+        print(f"Saved animation to {save_path}")
+    else:
+        from IPython.display import HTML
+        plt.close()
+        return HTML(ani.to_jshtml())
+
+def show_montage(volume, axis='z', indices=None, frame_indices=None, cmap='viridis'):
     """
-    # Normalize function
+    Show a montage of slices from a 4D volume (z, y, x, t) along a specified axis and selected frames.
+    """
+    axis = axis.lower()
+    assert axis in ('z', 'y', 'x'), "Axis must be 'z', 'y', or 'x'"
+    axis_map = {'z': 0, 'y': 1, 'x': 2}
+    ax_idx = axis_map[axis]
+
+    indices = indices or [volume.shape[ax_idx] // 2]
+    frame_indices = frame_indices or [0]
+
+    fig, axes = plt.subplots(len(indices), len(frame_indices), figsize=(3 * len(frame_indices), 3 * len(indices)))
+
+    if len(indices) == 1:
+        axes = axes[np.newaxis, :]
+    
+    if len(frame_indices) == 1:
+        axes = axes[:, np.newaxis]
+
+    for i, idx in enumerate(indices):
+        for j, t in enumerate(frame_indices):
+            ax = axes[i, j]
+            if axis == 'z':
+                img = volume[idx, :, :, t]
+            elif axis == 'y':
+                img = volume[:, idx, :, t]
+            elif axis == 'x':
+                img = volume[:, :, idx, t]
+            ax.imshow(img, cmap=cmap)
+            ax.set_title(f"Frame {t}, {axis.upper()}={idx}")
+            ax.axis("off")
+
+    plt.tight_layout()
+    plt.show()
+
+def extract_frames(arr):
+    if arr.ndim == 5:
+        return [arr[0, 0, ..., t] for t in range(arr.shape[-1])]
+    elif arr.ndim == 4:
+        return [arr[0, ..., t] for t in range(arr.shape[-1])]
+    elif arr.ndim == 3:
+        return [arr[..., t] for t in range(arr.shape[-1])]
+    else:
+        raise ValueError(f"Unsupported shape: {arr.shape}")
+
+    
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.animation as animation
+from IPython.display import HTML
+
+def overlay_frames(x, recon, interval=200, save_path=None, base_fps=5):
     def normalize(img):
         img = img.astype(np.float32)
         return (img - img.min()) / (img.max() - img.min() + 1e-8)
 
-    # Determine scale
-    K_rec = recon.shape[-1]
-    if scale is None:
-        K_gt = x.shape[-1]
-        scale = K_gt // K_rec
-
     # Extract frames
-    # recon: (1,C,H,W,K_rec) or (H,W,K_rec)
-    if recon.ndim == 5:
-        # remove batch and channel dims
-        recon_frames = [recon[0, 0, ..., t] for t in range(K_rec)]
-    elif recon.ndim == 4:
-        # single-channel, no batch dim: (C, H, W, K)
-        recon_frames = [recon[0, ..., t] for t in range(K_rec)]
-    elif recon.ndim == 3:
-        # no channel, no batch: (H, W, K)
-        recon_frames = [recon[..., t] for t in range(K_rec)]
+    recon_frames = extract_frames(recon)
+    x_frames = extract_frames(x)
+
+    K_rec = len(recon_frames)
+    K_gt = len(x_frames)
+
+    # Decide long vs short
+    if K_gt >= K_rec:
+        K_long, K_short = K_gt, K_rec
     else:
-        raise ValueError(f"Unsupported recon shape: {recon.shape}")
+        K_long, K_short = K_rec, K_gt
 
-    # Extract ground truth frames
-    truth_frames = [x[..., t * scale] for t in range(K_rec)]
+    # Adjust FPS
+    fps_long = base_fps
+    fps_short = base_fps * (K_short / K_long)
 
-    # Build overlay frames (red=recon, green=gt)
-    H, W = recon_frames[0].shape
+    # Print FPS for clarity
+    print(f"GT frames = {K_gt}, Recon frames = {K_rec}")
+    print(f"FPS (long) = {fps_long:.2f}, FPS (short) = {fps_short:.2f}")
+
+    # Resample frames so they match length
+    if K_gt > K_rec:
+        scale = K_gt // K_rec
+        x_frames = [x_frames[t * scale] for t in range(K_rec)]
+    elif K_rec > K_gt:
+        scale = K_rec // K_gt
+        recon_frames = [recon_frames[t * scale] for t in range(K_gt)]
+
+    # Overlay images
     overlay_frames = []
-    for gt_img, rec_img in zip(truth_frames, recon_frames):
+    for gt_img, rec_img in zip(x_frames, recon_frames):
         gt_n = normalize(gt_img)
         rec_n = normalize(rec_img)
+        H, W = gt_n.shape
         rgb = np.zeros((H, W, 3), dtype=np.float32)
-        rgb[..., 0] = rec_n  # red channel
-        rgb[..., 1] = gt_n   # green channel
+        rgb[..., 0] = rec_n  # red = recon
+        rgb[..., 1] = gt_n   # green = ground truth
         overlay_frames.append(rgb)
 
-    # Create animation
-    fig, ax = plt.subplots(figsize=(5,5))
+    # Animate
+    fig, ax = plt.subplots(figsize=(5, 5))
     im = ax.imshow(overlay_frames[0])
     ax.axis('off')
 
     def update(t):
         im.set_array(overlay_frames[t])
-        ax.set_title(f"Overlay Frame {t} (GT=green, Recon=red)")
+        ax.set_title(f"Frame {t} (GT=green, Recon=red)")
         return [im]
 
     ani = animation.FuncAnimation(
-        fig, update,
-        frames=K_rec,
-        interval=interval,
-        blit=True
+        fig, update, frames=len(overlay_frames),
+        interval=interval, blit=True
     )
-    plt.close(fig)
-    return HTML(ani.to_jshtml())
 
+    if save_path:
+        writer = animation.FFMpegWriter(fps=fps_long)  # always use fps_long
+        ani.save(save_path, writer=writer)
+        plt.close(fig)
+        print(f"Saved animation to {save_path}")
+    else:
+        plt.close(fig)
+        return HTML(ani.to_jshtml())
 
 def save_gif(recon, filename, fps=5, loop=0):
+    recon = np.asarray(recon)
+    if recon.ndim == 4 and recon.shape[0] == 1:
+        recon = recon[0]
     duration = 1.0 / fps
     writer = imageio.get_writer(filename, mode='I', duration=duration, loop=loop)
-
-    for frame in recon:
-        if frame.ndim == 2:
-            img = np.clip(frame, 0, 1)
-            img = (img * 255).astype(np.uint8)
-            rgb = np.stack([img, img, img], axis=-1)
-
-        elif frame.ndim == 3:
-            img = frame
-            if img.dtype != np.uint8:
-                img = np.clip(img, 0, 1)
-                rgb = (img * 255).astype(np.uint8)
-            else:
-                rgb = img
-
-        else:
-            raise ValueError(f"save_gif: each frame must be 2D or 3D, got shape {frame.shape}")
-
-        writer.append_data(rgb)
-
+    for i in range(recon.shape[-1]):
+        frame = recon[..., i]
+        writer.append_data(frame)
     writer.close()
+
+def display_gif(recon, fps=5, loop=0):
+    recon = np.asarray(recon)
+    if recon.ndim == 4 and recon.shape[0] == 1:
+        recon = recon[0]  # remove channel dimension
+
+    # Normalize for visibility
+    recon = recon - recon.min()
+    recon = (255 * recon / (recon.max() + 1e-6)).astype(np.uint8)
+
+    duration = 1.0 / fps
+    with imageio.get_writer('/tmp/temp_recon.gif', mode='I', duration=duration, loop=loop) as writer:
+        for i in range(recon.shape[-1]):
+            writer.append_data(recon[..., i])
+
+    display(Image(filename='/tmp/temp_recon.gif'))
+
+
+
+# will go to another category of utils:
+import torch
+import psutil
+import json
+import os
+import yaml
+from types import SimpleNamespace
+
+def load_config(path): # TODO: will go to utils.py
+    with open(path) as f:
+        cfg = yaml.safe_load(f)
+    return SimpleNamespace(**cfg)
+
+def log_memory_usage(label, log_path="memlog.json"):
+    torch.cuda.empty_cache()
+    mem = torch.cuda.max_memory_allocated() / (1024 ** 2)  # MB
+    record = {"label": label, "memory_MB": mem}
+
+    if os.path.exists(log_path):
+        with open(log_path, "r") as f:
+            logs = json.load(f)
+    else:
+        logs = []
+
+    logs.append(record)
+
+    with open(log_path, "w") as f:
+        json.dump(logs, f, indent=2)
+
+
+def log_metrics(label, avg_psnr, avg_ssim, log_path="performancelog.json"):
+    record = {"label": label, "psnr": avg_psnr, "ssim": avg_ssim}
+
+    if os.path.exists(log_path):
+        with open(log_path, "r") as f:
+            logs = json.load(f)
+    else:
+        logs = []
+
+    logs.append(record)
+
+    with open(log_path, "w") as f:
+        json.dump(logs, f, indent=2)        
+

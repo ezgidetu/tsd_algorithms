@@ -1,7 +1,7 @@
 import numpy as np
 import torch.nn as nn 
 
-# This file contains code adopted and modified from:
+# This code is ported from:
 # Source: https://github.com/jaejun-yoo/TDDIP/
 # Original file: models/basicnet.py
 # License: Creative Commons BY-NC 4.0 License 

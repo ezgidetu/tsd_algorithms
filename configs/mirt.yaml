@@ -1,0 +1,16 @@
+seed: 0
+gpu_num: 0
+
+# Optimization
+lr: 0.0005
+batch_size: 5
+n_iter: 10         
+is_batch_consistent_stepping: false
+is_batched_mode: false # not implemented yet
+
+# Modes
+noPLOT: false
+istest: false
+
+# Logging/checkpoints
+save_period: 10

@@ -2,23 +2,24 @@ seed: 0
 gpu_num: 0
 
 # Model configuration
-model: "basicnet"
+model: "basicnet2"
 latent_dim: 64          # z_k dimension
 hidden_dim: 512        # hidden layer size in MappingNet
 style_size: 8          # final reshaped size (8x8) of the mapping output
-depth: 0               # number of hidden layers in MappingNet
+depth: 0              # number of hidden layers in MappingNet
 Nr: 1                  # number of residual conv blocks
 ndf: 128               # base number of filters
 input_nch: 1
 output_nch: 1          # output channels
 need_bias: false
-up_factor: 16          # total upsampling factor: 64 for 512x512
+up_factor: 32          # total upsampling factor: 64 for 512x512
 upsample_mode: "nearest"
 
 # Optimization
 lr: 0.001
 batch_size: 1
-n_iter: 5000         
+n_iter: 5000       
+is_batch_consistent_stepping: false
 is_batched_mode: false # not implemented yet
 
 # Logging/checkpoints

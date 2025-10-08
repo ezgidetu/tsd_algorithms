@@ -1,4 +1,10 @@
+*.ckpt
+*.pt
+*.log
+__pycache__/
+models/guided_diffusion/
+models/pretrained/
 mirt_old.py
-mirt.py
 algorithm_base.py
+tddip_naive.py
 VERSION
