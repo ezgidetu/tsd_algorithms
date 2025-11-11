@@ -4,21 +4,43 @@ from matplotlib import animation
 from IPython.display import HTML, Image, display
 import imageio
 
+def center_slices_montage(vol3d, title=None, save_path=None, cmap="gray"):
+    """Show/save 3 orthogonal central slices from (Nx, Ny, Nz) volume."""
+    assert vol3d.ndim == 3, "Expected (Nx, Ny, Nz)"
+    Nx, Ny, Nz = vol3d.shape
+    cx, cy, cz = Nx // 2, Ny // 2, Nz // 2
+
+    fig, axs = plt.subplots(1, 3, figsize=(12, 4))
+    axs[0].imshow(vol3d[cx, :, :].T, origin="lower", cmap=cmap)
+    axs[0].set_title("X-center")
+    axs[1].imshow(vol3d[:, cy, :].T, origin="lower", cmap=cmap)
+    axs[1].set_title("Y-center")
+    axs[2].imshow(vol3d[:, :, cz].T, origin="lower", cmap=cmap)
+    axs[2].set_title("Z-center")
+    for ax in axs: ax.axis("off")
+    if title: fig.suptitle(title, fontsize=12)
+    fig.tight_layout()
+    if save_path:
+        fig.savefig(save_path, dpi=150, bbox_inches="tight")
+        plt.close(fig)
+    else:
+        plt.show()
+
+
 def animate_volume(volume, axis='z', index=None, cmap='viridis', interval=200, save_path=None, fps=5):
     axis = axis.lower()
     assert axis in ('z', 'y', 'x'), "Axis must be 'z', 'y', or 'x'"
-    axis_map = {'z': 0, 'y': 1, 'x': 2}
+    axis_map = {'z': 1, 'y': 2, 'x': 3}
     ax_idx = axis_map[axis]
     index = index if index is not None else volume.shape[ax_idx] // 2
 
-    # Define how to slice
     def get_slice(frame):
         if axis == 'z':
-            return volume[index, :, :, frame]
+            return volume[frame, index, :, :]
         elif axis == 'y':
-            return volume[:, index, :, frame]
+            return volume[frame, :, index, :]
         elif axis == 'x':
-            return volume[:, :, index, frame]
+            return volume[frame, :, :, index]
 
     fig, ax = plt.subplots()
     slice_0 = get_slice(0)
@@ -31,7 +53,7 @@ def animate_volume(volume, axis='z', index=None, cmap='viridis', interval=200, s
         ax.set_title(f"Frame {frame} @ {axis}={index}")
         return [im]
 
-    ani = animation.FuncAnimation(fig, update, frames=volume.shape[-1], interval=interval, blit=True)
+    ani = animation.FuncAnimation(fig, update, frames=volume.shape[0], interval=interval, blit=True)
     if save_path:
         ani.save(save_path, writer='ffmpeg', fps=fps)
         print(f"Saved animation to {save_path}")
@@ -40,13 +62,14 @@ def animate_volume(volume, axis='z', index=None, cmap='viridis', interval=200, s
         plt.close()
         return HTML(ani.to_jshtml())
 
+
 def show_montage(volume, axis='z', indices=None, frame_indices=None, cmap='viridis'):
     """
-    Show a montage of slices from a 4D volume (z, y, x, t) along a specified axis and selected frames.
+    Show a montage of slices from a 4D volume (t, z, y, x) along a specified axis and selected frames.
     """
     axis = axis.lower()
     assert axis in ('z', 'y', 'x'), "Axis must be 'z', 'y', or 'x'"
-    axis_map = {'z': 0, 'y': 1, 'x': 2}
+    axis_map = {'z': 1, 'y': 2, 'x': 3}
     ax_idx = axis_map[axis]
 
     indices = indices or [volume.shape[ax_idx] // 2]
@@ -64,11 +87,11 @@ def show_montage(volume, axis='z', indices=None, frame_indices=None, cmap='virid
         for j, t in enumerate(frame_indices):
             ax = axes[i, j]
             if axis == 'z':
-                img = volume[idx, :, :, t]
+                img = volume[t, idx, :, :]
             elif axis == 'y':
-                img = volume[:, idx, :, t]
+                img = volume[t, :, idx, :]
             elif axis == 'x':
-                img = volume[:, :, idx, t]
+                img = volume[t, :, :, idx]
             ax.imshow(img, cmap=cmap)
             ax.set_title(f"Frame {t}, {axis.upper()}={idx}")
             ax.axis("off")
@@ -78,15 +101,18 @@ def show_montage(volume, axis='z', indices=None, frame_indices=None, cmap='virid
 
 def extract_frames(arr):
     if arr.ndim == 5:
-        return [arr[0, 0, ..., t] for t in range(arr.shape[-1])]
+        return [arr[t, 0, 0, ...] for t in range(arr.shape[0])]
     elif arr.ndim == 4:
-        return [arr[0, ..., t] for t in range(arr.shape[-1])]
+        return [arr[t, ...] for t in range(arr.shape[0])]
     elif arr.ndim == 3:
-        return [arr[..., t] for t in range(arr.shape[-1])]
+        return [arr[t, ...] for t in range(arr.shape[0])]
     else:
         raise ValueError(f"Unsupported shape: {arr.shape}")
 
     
+
+####### OLD STAFF with OLD NOTATION! 
+
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.animation as animation

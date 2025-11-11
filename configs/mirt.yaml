@@ -1,11 +1,10 @@
 seed: 0
-gpu_num: 0
 
 # Optimization
-lr: 0.0005
-batch_size: 5
-n_iter: 10         
-is_batch_consistent_stepping: false
+lr_inv: 1e-5
+lr_var: 5e-5
+n_iter: 2         
+is_batch_consistent_stepping: true
 is_batched_mode: false # not implemented yet
 
 # Modes
@@ -14,3 +13,6 @@ istest: false
 
 # Logging/checkpoints
 save_period: 10
+
+# Metric
+metric: psnr

@@ -94,8 +94,8 @@ class TDDIPAlgorithm(TSDAlgorithm):
             x_t.requires_grad_(True) # for fitting
         return x_t # for evaluating
 
-    def backward_downstream_grad(self, x_t, grad_x_t, t):
-        x_t.backward(grad_x_t, retain_graph=True) # 
+    #def backward_downstream_grad(self, x_t, grad_x_t, t):
+    #    x_t.backward(grad_x_t, retain_graph=True) # 
 
     def set_eval_mode(self):
         self.mapping_net.eval()
