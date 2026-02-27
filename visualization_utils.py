@@ -5,20 +5,64 @@ from IPython.display import HTML, Image, display
 import imageio
 
 def center_slices_montage(vol3d, title=None, save_path=None, cmap="gray"):
-    """Show/save 3 orthogonal central slices from (Nx, Ny, Nz) volume."""
-    assert vol3d.ndim == 3, "Expected (Nx, Ny, Nz)"
-    Nx, Ny, Nz = vol3d.shape
-    cx, cy, cz = Nx // 2, Ny // 2, Nz // 2
+    """Show/save 3 orthogonal central slices from (Nz, Ny, Nx) volume."""
+    assert vol3d.ndim == 3, "Expected (Nz, Ny, Nx)"
+    Nz, Ny, Nx = vol3d.shape
+    cz, cy, cx = Nz // 2, Ny // 2, Nx // 2
 
     fig, axs = plt.subplots(1, 3, figsize=(12, 4))
-    axs[0].imshow(vol3d[cx, :, :].T, origin="lower", cmap=cmap)
-    axs[0].set_title("X-center")
-    axs[1].imshow(vol3d[:, cy, :].T, origin="lower", cmap=cmap)
-    axs[1].set_title("Y-center")
-    axs[2].imshow(vol3d[:, :, cz].T, origin="lower", cmap=cmap)
-    axs[2].set_title("Z-center")
-    for ax in axs: ax.axis("off")
-    if title: fig.suptitle(title, fontsize=12)
+    
+    axs[0].imshow(vol3d[cz, :, :], origin="upper", cmap=cmap)
+    axs[0].set_title("Z-center (XY plane)")
+    
+    axs[1].imshow(vol3d[:, cy, :], origin="upper", cmap=cmap)
+    axs[1].set_title("Y-center (XZ plane)")
+    
+    axs[2].imshow(vol3d[:, :, cx], origin="upper", cmap=cmap)
+    axs[2].set_title("X-center (YZ plane)")
+    
+    for ax in axs:
+        ax.axis("off")
+    if title:
+        fig.suptitle(title, fontsize=12)
+    fig.tight_layout()
+    if save_path:
+        fig.savefig(save_path, dpi=150, bbox_inches="tight")
+        plt.close(fig)
+    else:
+        plt.show()
+
+def mip_montage(vol3d, title=None, save_path=None, cmap="gray"):
+    """Show/save 3 orthogonal Maximum Intensity Projections from (Nz, Ny, Nx) volume.
+
+    vol3d: 3D numpy array, shape (Nz, Ny, Nx)
+    """
+    assert vol3d.ndim == 3, "Expected (Nz, Ny, Nx)"
+    Nz, Ny, Nx = vol3d.shape
+
+    # MIPs along each axis:
+    # - MIPz: collapse over z -> XY image
+    # - MIPy: collapse over y -> XZ image
+    # - MIPx: collapse over x -> YZ image
+    mip_z = vol3d.max(axis=0)  # (Ny, Nx)
+    mip_y = vol3d.max(axis=1)  # (Nz, Nx)
+    mip_x = vol3d.max(axis=2)  # (Nz, Ny)
+
+    fig, axs = plt.subplots(1, 3, figsize=(12, 4))
+
+    axs[0].imshow(mip_z, origin="upper", cmap=cmap)
+    axs[0].set_title("MIP over Z (XY)")
+
+    axs[1].imshow(mip_y, origin="upper", cmap=cmap)
+    axs[1].set_title("MIP over Y (XZ)")
+
+    axs[2].imshow(mip_x, origin="upper", cmap=cmap)
+    axs[2].set_title("MIP over X (YZ)")
+
+    for ax in axs:
+        ax.axis("off")
+    if title:
+        fig.suptitle(title, fontsize=12)
     fig.tight_layout()
     if save_path:
         fig.savefig(save_path, dpi=150, bbox_inches="tight")
@@ -57,6 +101,61 @@ def animate_volume(volume, axis='z', index=None, cmap='viridis', interval=200, s
     if save_path:
         ani.save(save_path, writer='ffmpeg', fps=fps)
         print(f"Saved animation to {save_path}")
+    else:
+        from IPython.display import HTML
+        plt.close()
+        return HTML(ani.to_jshtml())
+
+def animate_mip(volume, axis='z', cmap='viridis', interval=200, save_path=None, fps=5):
+    axis = axis.lower()
+    assert axis in ('z', 'y', 'x'), "Axis must be 'z', 'y', or 'x'"
+    
+    # Check if it's a torch tensor
+    is_torch = hasattr(volume, 'dim')
+
+    def get_mip(frame):
+        vol_frame = volume[frame]  # (Nz, Ny, Nx)
+        
+        if is_torch:
+            # PyTorch: use dim and extract [0] for values
+            if axis == 'z':
+                mip = vol_frame.max(dim=0)[0]
+            elif axis == 'y':
+                mip = vol_frame.max(dim=1)[0]
+            elif axis == 'x':
+                mip = vol_frame.max(dim=2)[0]
+            return mip.cpu().numpy()
+        else:
+            # NumPy: use axis directly
+            if axis == 'z':
+                mip = vol_frame.max(axis=0)
+            elif axis == 'y':
+                mip = vol_frame.max(axis=1)
+            elif axis == 'x':
+                mip = vol_frame.max(axis=2)
+            return mip
+
+    # Get min/max for colormap scaling
+    if is_torch:
+        vmin, vmax = volume.min().item(), volume.max().item()
+    else:
+        vmin, vmax = volume.min(), volume.max()
+
+    fig, ax = plt.subplots()
+    mip_0 = get_mip(0)
+    im = ax.imshow(mip_0, cmap=cmap, vmin=vmin, vmax=vmax)
+    ax.set_title(f"Frame 0 MIP over {axis.upper()}")
+    ax.axis("off")
+
+    def update(frame):
+        im.set_data(get_mip(frame))
+        ax.set_title(f"Frame {frame} MIP over {axis.upper()}")
+        return [im]
+
+    ani = animation.FuncAnimation(fig, update, frames=volume.shape[0], interval=interval, blit=True)
+    if save_path:
+        ani.save(save_path, writer='ffmpeg', fps=fps)
+        print(f"Saved MIP animation to {save_path}")
     else:
         from IPython.display import HTML
         plt.close()

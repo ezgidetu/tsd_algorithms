@@ -42,6 +42,7 @@ def _upschedule(up_factor):
 
     raise TypeError("up_factor must be int or (int,int,int).")
 
+  
 
 # ---------- mapping network (unchanged math, 3D-aware style size) ----------
 
@@ -68,6 +69,26 @@ class MappingNet3D(nn.Module):
     def forward(self, z):
         return self.net(z)
 
+# ---------- Central crop as a layer of network ----------
+class CenterCrop3D(nn.Module):
+    def __init__(self, target_shape):
+        """
+        target_shape: tuple or list of (D, H, W)
+        """
+        super().__init__()    
+        self.target_shape = target_shape
+    
+    def forward(self, x):
+        # x: (B, C, D, H, W)
+        B, C, D, H, W = x.shape
+        td, th, tw = self.target_shape
+
+        sd = (D - td) // 2
+        sh = (H - th) // 2
+        sw = (W - tw) // 2
+
+        return x[:, :, sd:sd+td, sh:sh+th, sw:sw+tw]
+    
 
 # ---------- main 3D UNet-ish tower ----------
 
@@ -99,7 +120,7 @@ class Net3D(nn.Module):
         # initial block
         layers = [
             conv3d(inp_ch, ndf, 3, bias=need_bias),
-            Norm(ndf),
+            #Norm(ndf),
             nn.LeakyReLU(inplace=True),
         ]
 
@@ -107,7 +128,7 @@ class Net3D(nn.Module):
         for _ in range(Nr):
             layers += [
                 conv3d(ndf, ndf, 3, bias=need_bias),
-                Norm(ndf),
+                #Norm(ndf),
                 nn.LeakyReLU(inplace=True),
             ]
 
@@ -119,13 +140,13 @@ class Net3D(nn.Module):
                     if upsample_mode == "trilinear" else \
                 nn.Upsample(scale_factor=scale, mode=upsample_mode),
                 conv3d(ndf, ndf, 3, bias=need_bias),
-                Norm(ndf),
+                #Norm(ndf),
                 nn.LeakyReLU(inplace=True),
             ]
             for _ in range(Nr):
                 layers += [
                     conv3d(ndf, ndf, 3, bias=need_bias),
-                    Norm(ndf),
+                    #Norm(ndf),
                     nn.LeakyReLU(inplace=True),
                 ]
 
@@ -133,10 +154,12 @@ class Net3D(nn.Module):
         layers += [conv3d(ndf, out_ch, 3, bias=need_bias)]
 
         self.net = nn.Sequential(*layers)
-
+        self.crop = CenterCrop3D(target_shape=tuple(opt.target_shape))
     def forward(self, z, s=None):
         """
         z: (B, C, D, H, W)
         s: optional style input (unused here; wire it in if you modulate).
         """
-        return self.net(z)
+        x = self.net(z)
+        x_cropped = self.crop(x)  
+        return x_cropped

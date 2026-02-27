@@ -1,6 +1,8 @@
 *.ckpt
 *.pt
 *.log
+*.old
+*.md
 __pycache__/
 models/guided_diffusion/
 models/pretrained/

@@ -1,0 +1,45 @@
+# IDM Configuration for 3D Volumetric CT with ADMM-TV
+
+# General settings
+seed: 0
+gpu_num: 0
+istest: false
+save_period: 10
+
+data:
+    ndim: 3              # 3D volumetric mode
+    image_size: 120
+    channels: 1
+
+model:
+    ckpt_load_name: "tsd_algorithms/models/pretrained/model_checkpoints_lava_120/ema_0.9999_050000.pt"
+    image_size: 120
+    num_channels: 128
+    num_res_blocks: 2
+    channel_mult: "1,1,2,3"
+    learn_sigma: true
+    attention_resolutions: "30,15"
+    use_scale_shift_norm: true
+    resblock_updown: true
+    dropout: 0.1
+
+diffusion:
+    beta_schedule: cosine
+    num_diffusion_timesteps: 1000
+
+sampling:
+    type: "dds"
+    eta: 0.85           # Stochasticity (0=DDIM, 1=DDPM)
+    y_scale: 1.0        # Divide y by this so reconstruction lies in [0, 1].
+                        # Estimate: x_approx = A[0].T(y[0]) / A[0].T(A[0](ones)).clamp(1e-8)
+                        #           y_scale = x_approx.max().item()
+    sigma_y: 0.0        # Measurement noise level
+    T_sampling: 100     # Number of DDIM sampling steps (= optimization iterations)
+
+    # 3D-specific: ADMM-TV data consistency parameters
+    gamma: 1.0          # Not used in 3D (kept for compatibility)
+    rho: 10.0           # ADMM penalty parameter (controls step size)
+    lamb: 0.01          # TV regularization weight (higher = more smoothing)
+    n_admm: 1           # Number of ADMM iterations per diffusion step
+    n_cg: 10            # Number of CG iterations (increase for accuracy)
+    model_batch_size: 20  # Batch size for 3D model inference (adjust for GPU memory)

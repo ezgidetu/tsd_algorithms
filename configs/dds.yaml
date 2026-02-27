@@ -1,0 +1,59 @@
+# General settings
+seed: 0
+gpu_num: 0
+istest: false
+n_iter: 1600  # Total steps: T_sampling × ceil(T/batch_size). Adjust based on your T.
+              # Example: T=128 frames, batch_size=8 → 100 × 16 = 1600
+save_period: 20
+
+data:
+    ndim: 2              # 2 for 2D (per-frame), 3 for 3D (volumetric)
+    image_size: 256
+    channels: 1
+
+model:
+    type: "diffunet"
+    in_channels: 1
+    out_channels: 2
+    num_channels: 256
+    num_heads: 4
+    num_res_blocks: 1
+    attention_resolutions: "16"
+    dropout: 0.0
+    resamp_with_conv: True
+    learn_sigma: True
+    use_scale_shift_norm: true
+    use_fp16: false
+    resblock_updown: true
+    num_heads_upsample: -1
+    var_type: 'fixedsmall'
+    num_head_channels: 64
+    image_size: 256
+    class_cond: false
+    use_new_attention_order: false
+    ckpt_load_name: "AAPM256_1M.pt"
+
+diffusion:
+    beta_schedule: linear
+    beta_start: 0.0001
+    beta_end: 0.02
+    num_diffusion_timesteps: 1000
+
+sampling:
+    type: "dds"
+    gamma: 1.0          # Data fidelity weight (gradient step size after normalization)
+    eta: 0.85           # Stochasticity (0=DDIM, 1=DDPM)
+    y_scale: 1.0        # Divide y by this so reconstruction lies in [0, 1].
+                        # Estimate: x_approx = A[0].T(y[0]) / A[0].T(A[0](ones)).clamp(1e-8)
+                        #           y_scale = x_approx.max().item()
+    sigma_y: 0.0        # Measurement noise level
+    batch_size: 8       # Consecutive frames per batch (for memory efficiency)
+    is_batch_consistent_stepping: true  # Process consecutive frames together
+    T_sampling: 100     # Number of DDIM sampling steps (subsampled from 1000)
+
+    # 3D-specific parameters (for ADMM-TV data consistency)
+    rho: 10.0           # ADMM penalty parameter
+    lamb: 0.01          # TV regularization weight
+    n_admm: 1           # Number of ADMM iterations per diffusion step
+    n_cg: 10            # Number of CG iterations
+    model_batch_size: 20  # Batch size for 3D model inference
