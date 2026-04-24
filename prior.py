@@ -142,6 +142,8 @@ class SmoothSpatialTV(SpatialPrior):
         Note: When axes are selected independently (not all xyz), computes
         anisotropic TV by treating each direction independently.
         """
+        if self.lam == 0.0:
+            return 0.0
         dx, dy, dz = _forward_grads(x_t)
 
         if _is_tensor(x_t):

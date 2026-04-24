@@ -11,6 +11,7 @@ __version__ = __get_version()
 import tomosipo.torch_support
 
 from .mirt import mirt
+from .mirt_imwip import mirt_imwip
 from .tddip import tddip
 from .tddip_naive import tddip_naive
 from .dds import dds

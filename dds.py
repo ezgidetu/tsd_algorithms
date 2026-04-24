@@ -56,8 +56,8 @@ def dds(A, y, config, x_gt=None, solver=None):
         solver = DDSAlgorithm(A, y, config)
 
     if not getattr(config, "istest", False):
-        recon = solver.run(solver.T_sampling)
-        return (recon, solver) if new_solver else recon
+        x_dyn, _ = solver.run(solver.T_sampling)
+        return (x_dyn, solver) if new_solver else x_dyn
 
     recon, metrics = solver.evaluate(x_gt)
     return (recon, metrics, solver) if new_solver else (recon, metrics)
@@ -97,19 +97,25 @@ class DDSAlgorithm(TSDAlgorithm):
         T_frames = A.num_bins
         # A.domain_shape = (T_frames, D, H, W); per-frame volume is (D, H, W).
         # The 2D diffusion model is applied slice-by-slice along depth.
-        device = torch.device(f"cuda:{getattr(config, 'gpu_num', 0)}" if torch.cuda.is_available() else "cpu")
         vol_shape = tuple(A.domain_shape)[1:]      # (D, H, W)
         self.model_batch_size = getattr(config.sampling, 'model_batch_size', vol_shape[0])
+        # Needed before super().__init__() since DDSOptimizer is constructed here
+        # and self.device is only set by the base class.
+        device = torch.device(f"cuda:{getattr(config, 'gpu_num', 0)}" if torch.cuda.is_available() else "cpu")
 
-        initial_noise = torch.randn(*vol_shape, device=device)
-        self.x_buf = initial_noise.unsqueeze(0).expand(T_frames, -1, -1, -1).clone()  # [T, D, H, W]
+        # Store x_buf on CPU (pinned for fast H2D).  T × vol_shape at float32
+        # easily exceeds GPU VRAM for large volumes (e.g. 32×512³ = 16 GB).
+        # Gradients are w.r.t. x_0 from generate_xt, never w.r.t. x_buf itself,
+        # so x_buf does not need to reside on the GPU between diffusion steps.
+        self.x_buf = torch.randn(T_frames, *vol_shape).pin_memory()  # [T, D, H, W] CPU pinned
 
         # ========== Setup optimizer ==========
         # x_buf slices are the time-variant parameters (one 3D volume per frame)
         time_variant_params = [[self.x_buf[t]] for t in range(T_frames)]
         optimizer = DDSOptimizer(
             time_variant_params=time_variant_params,
-            dds_algo=self
+            dds_algo=self,
+            device=device,
         )
 
         # ========== Measurement normalization ==========
@@ -159,33 +165,37 @@ class DDSAlgorithm(TSDAlgorithm):
     def generate_xt(self, t, requires_grad=False):
         """Tweedie denoising: apply 2D model slice-by-slice to 3D volume."""
         if self._optimizer.current_diffusion_idx >= len(self.timesteps):
-            return self.x_buf[t].detach()
+            return self.x_buf[t].to(self.device)
 
         i = self.timesteps[self._optimizer.current_diffusion_idx]
-        x_t = self.x_buf[t]                                   # (D, H, W)
-        D = x_t.shape[0]
+        D = self.x_buf.shape[1]
         alpha_t = self.alphas_cumprod[i]
         t_tensor = torch.tensor([i], device=self.device)
+        sqrt_alpha = torch.sqrt(alpha_t)
+        sqrt_one_minus_alpha = torch.sqrt(1 - alpha_t)
+
+        # Accumulate results on CPU to avoid holding two D×H×W GPU tensors
+        # simultaneously during the slice loop (saves ~1 GB peak GPU memory).
+        x_0_cpu = torch.empty_like(self.x_buf[t])  # CPU (D, H, W) float32
 
         with torch.no_grad():
-            slices = x_t.unsqueeze(1)                          # (D, 1, H, W)
-            x_0_slices = torch.empty_like(slices)
-            sqrt_alpha = torch.sqrt(alpha_t)
-            sqrt_one_minus_alpha = torch.sqrt(1 - alpha_t)
-
             for s in range(0, D, self.model_batch_size):
                 e = min(s + self.model_batch_size, D)
-                batch = slices[s:e]                            # (B, 1, H, W)
+                # H2D only this slice batch — never the full volume
+                batch = self.x_buf[t, s:e].to(self.device, non_blocking=True).unsqueeze(1)
                 eps = self.model(batch, t_tensor.expand(e - s))
                 if eps.shape[1] == 2:                          # learned variance
                     eps = eps[:, :1, :, :]
-                x_0_slices[s:e] = (batch - sqrt_one_minus_alpha * eps) / sqrt_alpha
+                x_0_sl = (batch.squeeze(1) - sqrt_one_minus_alpha * eps.squeeze(1)) / sqrt_alpha
+                # Scale from diffusion space [-1, 1] to CT space [0, 1] in-place
+                x_0_sl.add_(1.0).div_(2.0)
+                x_0_cpu[s:e].copy_(x_0_sl, non_blocking=True)  # D2H immediately
 
-            x_0 = x_0_slices.squeeze(1)                       # (D, H, W)
-            # Scale from diffusion space [-1, 1] to CT space [0, 1]
-            x_0 = (x_0 + 1.0) / 2.0
-
-        return x_0
+        # Release UNet skip-connection activations from the caching allocator so
+        # ASTRA can allocate its internal volume texture for forward projection.
+        torch.cuda.empty_cache()
+        # Load full x_0 to GPU once for ASTRA forward/backward projection
+        return x_0_cpu.to(self.device)
 
     def log_status(self, step, loss):
         """Log progress with diffusion timestep info."""
@@ -202,21 +212,41 @@ class DDSOptimizer(TSDOptimizer):
     to all frames using stored x_0 estimates and gradients.
     """
 
-    def __init__(self, time_variant_params, dds_algo):
+    def __init__(self, time_variant_params, dds_algo, device):
         super().__init__(
             time_invariant_params=[],
             time_variant_params=time_variant_params
         )
         self.dds_algo = dds_algo
+        self._device = device
         self.current_diffusion_idx = 0
-        # Opt in to the base-class frame buffer for storing Tweedie x_0 estimates
+        # frame_buf stores Tweedie x_0 estimates on CPU (same reasoning as x_buf).
+        # algo.py fills it via fb[t].copy_(x_t) — a D2H transfer per frame.
+        # DDSOptimizer.step() moves each frame to GPU individually for the DDIM update.
         self._init_frame_buf(
             dds_algo.x_buf.shape[1:],
-            device=dds_algo.x_buf.device,
+            device="cpu",
             dtype=dds_algo.x_buf.dtype,
         )
-        self._noise_buf = torch.empty_like(dds_algo.x_buf[0])  # [D, H, W]
+        # grad_buf stores per-frame data-consistency gradients on pinned CPU memory.
+        # Without this, accumulate_grad() would clone each 512 MB GPU grad tensor,
+        # filling T × 512 MB = 16 GB of GPU VRAM before optimizer.step() can clear them.
+        T_frames = dds_algo.x_buf.shape[0]
+        self._grad_buf = torch.zeros(T_frames, *dds_algo.x_buf.shape[1:]).pin_memory()
+        # noise_buf stays on GPU: added to x_next (GPU tensor) inside step()
+        self._noise_buf = torch.empty(*dds_algo.x_buf.shape[1:], device=device)
         self._apply_noise = False
+
+    def accumulate_grad(self, t, grads_invariant, grads_variant):
+        """Copy gradient from GPU to pinned CPU immediately to avoid GPU accumulation."""
+        if grads_variant and grads_variant[0] is not None:
+            g = grads_variant[0]
+            if isinstance(g, torch.Tensor):
+                self._grad_buf[t].copy_(g)  # blocking D2H — CPU buf must be ready before step()
+            else:
+                self._grad_buf[t].fill_(g)
+        # Point time_variant_grads at the CPU slice (not a GPU clone).
+        self.time_variant_grads[t] = [self._grad_buf[t]]
 
     def step(self):
         """Apply DC correction + DDIM transition for all frames, then advance."""
@@ -231,9 +261,10 @@ class DDSOptimizer(TSDOptimizer):
             for t in range(self.T):
                 if self.time_variant_grads[t] is None:
                     continue
-                x_0 = self.frame_buf[t]
-                grad = self.time_variant_grads[t][0]
-                x_t = self.dds_algo.x_buf[t]
+                dev = self._device
+                x_0 = self.frame_buf[t].to(dev, non_blocking=True)         # CPU pinned → GPU
+                grad = self.time_variant_grads[t][0].to(dev, non_blocking=True)  # CPU pinned → GPU
+                x_t = self.dds_algo.x_buf[t].to(dev, non_blocking=True)    # CPU pinned → GPU
 
                 # DC correction in CT space [0, 1] (x_0 from frame_buf is in [0, 1])
                 grad_norm = torch.norm(grad)
@@ -242,9 +273,12 @@ class DDSOptimizer(TSDOptimizer):
                 # Scale corrected estimate back to diffusion space [-1, 1] for DDIM
                 x_0_dc_diff = x_0_dc * 2.0 - 1.0
 
-                # DDIM transition (x_t / x_buf lives in diffusion space [-1, 1])
+                # DDIM transition (x_t / x_buf lives in diffusion space [-1, 1]).
+                # At the final step (j < 0) store CT-space x_0_dc [0,1] directly —
+                # x_buf is only read back via generate_xt after all steps complete,
+                # so the diffusion-space invariant no longer applies.
                 if j < 0:
-                    x_next = x_0_dc_diff
+                    x_next = x_0_dc  # CT space [0, 1] — final reconstruction
                 else:
                     alpha_j = self.dds_algo.alphas_cumprod[j]
                     eps = (x_t - torch.sqrt(alpha_t) * x_0_dc_diff) / torch.sqrt(1 - alpha_t)
@@ -257,7 +291,7 @@ class DDSOptimizer(TSDOptimizer):
                     if sigma > 0 and self._apply_noise:
                         x_next = x_next + sigma * self._noise_buf
 
-                self.dds_algo.x_buf[t] = x_next
+                self.dds_algo.x_buf[t].copy_(x_next.cpu())  # D2H back to pinned CPU buf
 
         self.current_diffusion_idx += 1
         return self.time_variant_params

@@ -33,7 +33,7 @@ def load_diffusion_model(model_cfg, data_cfg, device):
         num_head_channels=64,
         num_heads_upsample=-1,
         use_scale_shift_norm=getattr(model_cfg, 'use_scale_shift_norm', True),
-        use_fp16=False,
+        use_fp16=getattr(model_cfg, 'use_fp16', False),
         resblock_updown=getattr(model_cfg, 'resblock_updown', True),
         dropout=getattr(model_cfg, 'dropout', 0.1),
         use_new_attention_order=False,
@@ -49,7 +49,15 @@ def load_diffusion_model(model_cfg, data_cfg, device):
         state_dict = ckpt
 
     state_dict = {k.replace("module.", ""): v for k, v in state_dict.items()}
-    state_dict = {k: v.float() if v.is_floating_point() else v for k, v in state_dict.items()}
+    use_fp16 = getattr(model_cfg, 'use_fp16', False)
+    if not use_fp16:
+        # Upcast to float32 so weights and activations are consistent.
+        state_dict = {k: v.float() if v.is_floating_point() else v for k, v in state_dict.items()}
     model.load_state_dict(state_dict)
+    if use_fp16:
+        # convert_to_fp16() converts ALL torso weights AND biases to fp16 together,
+        # which avoids the "Input type (Half) and bias type (float)" mismatch that
+        # occurs when activations are cast to fp16 but biases are still float32.
+        model.convert_to_fp16()
     model.eval().to(device)
     return model

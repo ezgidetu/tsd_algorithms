@@ -1,29 +1,28 @@
 seed: 0
 gpu_num: 0
 
-# Model configuration
+# Model
 model: "basicnet3d"
 ndim: 3
-latent_dim: 64          # z_k dimension
-hidden_dim: 512        # hidden layer size in MappingNet
-style_size: 4          # final reshaped size (4x4x4) of the mapping output
-depth: 0              # number of hidden layers in MappingNet
-Nr: 1                  # number of residual conv blocks
-ndf: 64               # base number of filters
+latent_dim: 64
+hidden_dim: 512
+style_size: 4
+depth: 0
+Nr: 1
+ndf: 64
 input_nch: 1
-output_nch: 1          # output channels
+output_nch: 1
 need_bias: false
-up_factor: 32          # total upsampling factor: 64 for 512x512
+up_factor: 32
 upsample_mode: "trilinear"
 target_shape: [100, 120, 120]
 
 # Optimization
 lr: 0.0001
-batch_size: 1
-n_iter: 500    
+n_iter: 500
 is_batch_consistent_stepping: true
 
-# Logging/checkpoints
+# Logging
 save_period: 10
 ckpt_root: "./logs/"
 memo: ""

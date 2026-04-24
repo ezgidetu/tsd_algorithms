@@ -1,0 +1,723 @@
+from abc import ABC, abstractmethod
+from contextlib import nullcontext
+from multiprocessing.shared_memory import SharedMemory
+import torch.multiprocessing as _mp
+import importlib
+import os
+
+import numpy as np
+import torch
+import time as _bench_time  # [BENCH] remove when done
+
+
+from tomosipo_dynamic.DynamicData import dynamic_data, is_dynamic_data
+from tsd_algorithms.prior import ZeroPrior, TemporalPrior
+from tsd_algorithms.optim import TSDOptimizer
+
+
+# ---------------------------------------------------------------------------
+# Worker process function (module-level so it is picklable under 'spawn')
+# ---------------------------------------------------------------------------
+#
+# Design
+# ------
+# Each worker owns a contiguous slice of frames (round-robin assignment).
+# It keeps its own GPU-resident copies of ALL time-invariant params (e.g. x)
+# and the variant params for its assigned frames (e.g. motion_params[my_frames]).
+#
+# x and motion_params are synced from SHM *once* at startup.
+# After that they evolve in lock-step with the main process via gradient updates.
+#
+# CUDA IPC gradient exchange (no SHM for gradients):
+#
+#   Phase 1  ('compute')
+#     - zero_grad; run update_frame for each assigned frame
+#     - put (device_id, g_inv_gpu, variant_grads_cpu, frame_losses) in result_q
+#       (PyTorch ForkingPickler handles CUDA IPC — no D2H, no SHM write)
+#
+#   Phase 2  ('apply', total_grad_tensor)
+#     - receive from task_q (IPC-mapped GPU tensor from main's device)
+#     - .to(dev) — GPU-to-GPU via PCIe P2P or system-memory staging
+#     - set as time_invariant_grads[0]; call optimizer.step()
+#
+# Because all workers start from the same initial x and apply identical
+# total_grad each step, their x_local copies remain bit-identical to
+# the main process's x at all times.  No per-step x broadcast is needed.
+#
+# Expected IPC overhead (4 GPUs, 504 MB volume, PCIe without NVLink):
+#   Phase 1:  4 workers compute concurrently, then put GPU tensor in result_q
+#             main receives 4 tensors, launches concurrent H2D to GPU 0
+#             using separate CUDA streams → all 4 PCIe links run in parallel
+#             → ~40 ms (one-link bottleneck) vs ~280 ms SHM path
+#   Phase 2:  main puts total_grad in 4 task_qs; workers receive and
+#             do concurrent .to(dev) on their own PCIe links → ~40 ms
+#   Total IPC overhead: ~80 ms vs ~440 ms SHM path
+# ---------------------------------------------------------------------------
+
+def _mp_worker_fn(init_dict, task_q, result_q):
+    """
+    Persistent worker — one per GPU.
+
+    SHM layout (one-time init only)
+    ----------
+    x_shm          vol_shape          main → workers  ONE-TIME init
+    mp_shm         (T, n_mp)          main → workers  ONE-TIME init
+    y_shm          (T, *proj_shape)   constant        one-time init
+
+    Gradient exchange uses CUDA IPC via torch.multiprocessing queues.
+    """
+    import sys
+    sys.path.insert(0, init_dict['project_root'])
+
+    import time as _time
+    import torch
+    import numpy as np
+    from multiprocessing.shared_memory import SharedMemory
+    from types import SimpleNamespace
+    from tomosipo_dynamic.DynamicOperator import dynamicoperator
+
+    device_id   = init_dict['device_id']
+    my_frames   = init_dict['my_frames']
+    A_kwargs    = init_dict['A_init_args']
+    vol_shape   = tuple(init_dict['x_shape'])
+    mp_shape    = tuple(init_dict['mp_shape'])
+    y_shape     = tuple(init_dict['y_shape'])
+
+    # --- attach to one-time init shared memory ---
+    y_shm  = SharedMemory(name=init_dict['y_shm_name'])
+    x_shm  = SharedMemory(name=init_dict['x_shm_name'])
+    mp_shm = SharedMemory(name=init_dict['mp_shm_name'])
+
+    y_arr  = np.ndarray(y_shape,   dtype=np.float32, buffer=y_shm.buf)
+    x_arr  = np.ndarray(vol_shape, dtype=np.float32, buffer=x_shm.buf)
+    mp_arr = np.ndarray(mp_shape,  dtype=np.float32, buffer=mp_shm.buf)
+
+    # --- reconstruct operator and algorithm on this GPU ---
+    dev = torch.device(f'cuda:{device_id}')
+    A_worker = dynamicoperator(**A_kwargs, devices=[device_id])
+
+    y_np = np.array(y_arr, dtype=np.float32)
+    y_tensor = torch.from_numpy(y_np).pin_memory()
+
+    config_worker = SimpleNamespace(**init_dict['config_dict'])
+    config_worker.device     = dev
+    config_worker.istest     = False
+    config_worker.batch_size = len(my_frames)
+    config_worker.save_period = 10_000_000
+
+    mod       = importlib.import_module(init_dict['algo_cls_module'])
+    algo_cls  = getattr(mod, init_dict['algo_cls_name'])
+    algo      = algo_cls(A_worker, y_tensor, config_worker)
+
+    # ------------------------------------------------------------------
+    # One-time init: sync x and motion_params from SHM → GPU
+    # After this workers maintain their own copies; no per-step broadcast.
+    # Pre-allocate a pinned buffer to avoid cudaMallocHost during init H2D.
+    # ------------------------------------------------------------------
+    x_pinned = torch.empty(vol_shape, pin_memory=True, dtype=torch.float32)
+    x_pinned.numpy()[:] = x_arr
+    algo._optimizer.time_invariant_params[0].copy_(x_pinned)
+    torch.cuda.synchronize(dev)
+    del x_pinned  # free once init is done; ASTRA needs the VRAM
+
+    if hasattr(algo, 'motion_params'):
+        mp_cpu = torch.from_numpy(np.array(mp_arr, dtype=np.float32))
+        algo.motion_params.copy_(mp_cpu.to(dev))
+        torch.cuda.synchronize(dev)
+
+    # Release SHM handles (init data fully consumed; main owns/unlinks them)
+    for shm in (y_shm, x_shm, mp_shm):
+        shm.close()
+
+    # Persistent GPU send buffer for Phase 1 gradient IPC.
+    # Re-using the same allocation avoids per-step cudaMalloc/free and the
+    # associated IPC cleanup races that prevent empty_cache() from working.
+    # The protocol guarantees main finishes reading (stream-sync + del
+    # worker_results) before we receive the next 'compute' and overwrite it.
+    grad_x_send_buf = torch.zeros(vol_shape, device=dev, dtype=torch.float32)
+
+    # ------------------------------------------------------------------
+    # Main loop
+    # ------------------------------------------------------------------
+    while True:
+        task = task_q.get()
+        if task is None:            # shutdown
+            break
+
+        # ---- Phase 1: compute gradients --------------------------------
+        if task == 'compute':
+            _t0 = _time.perf_counter()
+            algo._optimizer.zero_grad()
+            frame_losses = {}
+            for t in my_frames:
+                frame_losses[t] = algo.update_frame(t)
+            torch.cuda.synchronize(dev)
+            _t_compute = _time.perf_counter()
+
+            # Copy gradient into the persistent send buffer, then immediately
+            # release the accumulated gradient tensor so empty_cache() can
+            # return its 504 MiB to the CUDA driver before main starts its
+            # reduce allocations.  Worker 0 shares GPU 0 with main, so every
+            # freed page here is a page available for main's g_copies.
+            # Order matters: copy → release → empty_cache (not the reverse).
+            g_inv = algo._optimizer.time_invariant_grads[0]
+            if g_inv is not None:
+                grad_x_send_buf.copy_(g_inv)  # fast same-device GPU memcpy
+            else:
+                grad_x_send_buf.zero_()
+            # Release — g_inv is no longer needed; the data is in grad_x_send_buf.
+            algo._optimizer.time_invariant_grads[0] = None
+            del g_inv
+            # Flush: return the 504 MiB grad + compute-loop cached tensors
+            # (x_t, grad_data, etc.) to the CUDA driver.
+            torch.cuda.empty_cache()
+
+            # Variant grads: small (T × n_mp floats) — send as CPU tensors.
+            variant_grads = {}
+            for t in my_frames:
+                g_var = algo._optimizer.time_variant_grads[t]
+                if g_var is not None and len(g_var) > 0 and g_var[0] is not None:
+                    variant_grads[t] = g_var[0].detach().cpu()
+                else:
+                    variant_grads[t] = None
+
+            _t_prep = _time.perf_counter()
+            result_q.put((device_id, grad_x_send_buf, variant_grads, frame_losses))
+            _t_put = _time.perf_counter()
+            print(f"[Worker {device_id}] compute={_t_compute-_t0:.3f}s  "
+                  f"prep={_t_prep-_t_compute:.3f}s  put={_t_put-_t_prep:.3f}s", flush=True)
+
+        # ---- Phase 2: apply total gradient update ----------------------
+        elif isinstance(task, tuple) and task[0] == 'apply':
+            _t0 = _time.perf_counter()
+            _, total_grad_ipc = task
+
+            # Move total_grad from main's device to this worker's device.
+            # GPU-to-GPU via PCIe (or NVLink if available); uses PyTorch's
+            # caching allocator so no cudaMalloc on the hot path.
+            total_grad_local = total_grad_ipc.to(dev)
+            torch.cuda.synchronize(dev)
+            _t_h2d = _time.perf_counter()
+
+            # Update x_local and variant params for my_frames.
+            algo._optimizer.time_invariant_grads[0] = total_grad_local
+            algo._optimizer.step()
+            torch.cuda.synchronize(dev)
+            _t_step = _time.perf_counter()
+
+            # Release the grad tensor and return pages to CUDA driver so ASTRA
+            # can use cudaMalloc for volume arrays in the next Phase 1.
+            algo._optimizer.time_invariant_grads[0] = None
+            del total_grad_local, total_grad_ipc
+            torch.cuda.empty_cache()
+
+            print(f"[Worker {device_id}] p2p={_t_h2d-_t0:.3f}s  "
+                  f"opt_step={_t_step-_t_h2d:.3f}s", flush=True)
+            result_q.put(device_id)
+
+
+# ---------------------------------------------------------------------------
+# TSDAlgorithm base class
+# ---------------------------------------------------------------------------
+
+class TSDAlgorithm(ABC):
+    def __init__(
+            self,
+            A,
+            y,
+            *,
+            prior=None,
+            variant_prior=None,
+            invariant_prior=None,
+            data_loss=None,
+            optimizer,
+            config=None,
+        ):
+
+            self._A = A
+            self._y = y
+            self.T = A.num_bins
+
+            self._config = config or object()
+            self.device = getattr(
+                self._config, "device",
+                torch.device("cuda" if torch.cuda.is_available() else "cpu"),
+            )
+            self.B = getattr(self._config, "batch_size", A.num_bins)
+
+            if isinstance(self._y, torch.Tensor):
+                self.backend = "torch"
+                if self._y.device.type == "cpu" and not self._y.is_pinned():
+                    self._y = self._y.pin_memory()
+            elif isinstance(self._y, np.ndarray):
+                self.backend = "numpy"
+            else:
+                raise TypeError(
+                    f"Unsupported data type for y: {type(self._y)!r}. "
+                    "Expected torch.Tensor or np.ndarray."
+                )
+
+            self._optimizer = optimizer
+            self._opt_vars = {}
+            self.is_torch = self.backend == "torch"
+            self.no_grad_ctx = nullcontext() if self.is_torch else torch.no_grad()
+
+            self.prior = prior if prior is not None else ZeroPrior()
+            self.variant_prior = variant_prior
+            self.invariant_prior = invariant_prior
+            self._data_loss_fn = data_loss
+            self.loss_history = []
+
+            self._x_cache = {}
+
+            # Multi-GPU worker state (populated lazily on first update_batch)
+            self._workers    = None
+            self._shm_blocks = []
+
+    # ---------- subclass interface ----------
+
+    @abstractmethod
+    def generate_xt(self, t, requires_grad=False):
+        raise NotImplementedError
+
+    def set_eval_mode(self):
+        pass
+
+    # ---------- multi-GPU worker management ----------
+
+    def _setup_workers(self):
+        """Spawn one persistent worker process per GPU.
+
+        Workers receive one-time init data (x, motion_params, y) via POSIX SHM,
+        then exchange gradients each step via CUDA IPC through torch.multiprocessing
+        queues — eliminating the SHM bandwidth bottleneck (~5 GB/s on this host).
+        """
+        ctx = _mp.get_context('spawn')
+
+        n_gpus    = len(self._A._devices)
+        T         = self._A.num_bins
+        vol_shape = tuple(self._optimizer.time_invariant_params[0].shape)
+        vol_numel = int(np.prod(vol_shape))
+
+        # Infer mp_shape from motion_params if present, else from variant params
+        if hasattr(self, 'motion_params') and isinstance(
+                getattr(self, 'motion_params', None), torch.Tensor):
+            mp_shape = tuple(self.motion_params.shape)
+        else:
+            vp = self._optimizer.time_variant_params
+            if vp and vp[0]:
+                numel_per_frame = sum(
+                    int(np.prod(p.shape)) if hasattr(p, 'shape') else 1
+                    for p in vp[0]
+                )
+            else:
+                numel_per_frame = 1
+            mp_shape = (T, numel_per_frame)
+        mp_numel = int(np.prod(mp_shape))
+
+        y_cpu = self._y if isinstance(self._y, torch.Tensor) else torch.as_tensor(self._y)
+        if y_cpu.is_cuda:
+            y_cpu = y_cpu.cpu()
+        y_np    = np.array(y_cpu, dtype=np.float32)
+        y_shape = tuple(y_np.shape)
+        y_numel = int(y_np.size)
+
+        # --- allocate one-time init SHM ---
+        def _alloc(numel):
+            shm = SharedMemory(create=True, size=max(int(numel * 4), 1))
+            self._shm_blocks.append(shm)
+            return shm
+
+        x_shm  = _alloc(vol_numel)
+        mp_shm = _alloc(mp_numel)
+        y_shm  = _alloc(y_numel)
+
+        # Write initial state into SHM
+        x_arr  = np.ndarray(vol_shape, dtype=np.float32, buffer=x_shm.buf)
+        mp_arr = np.ndarray(mp_shape,  dtype=np.float32, buffer=mp_shm.buf)
+        y_arr  = np.ndarray(y_shape,   dtype=np.float32, buffer=y_shm.buf)
+
+        x_main = self._optimizer.time_invariant_params[0]
+        x_arr[:] = (x_main.detach().cpu() if x_main.is_cuda else x_main).numpy()
+
+        if hasattr(self, 'motion_params'):
+            mp_np = self.motion_params.detach().cpu().numpy()
+            mp_arr[:] = mp_np
+        y_arr[:] = y_np
+
+        # Extract picklable config
+        config_dict = {}
+        cfg = self._config
+        for key in ('lr_inv', 'lr_var', 'learning_rate_inv', 'learning_rate_var',
+                    'is_batch_consistent_stepping', 'save_period'):
+            if hasattr(cfg, key):
+                val = getattr(cfg, key)
+                try:
+                    import pickle; pickle.dumps(val)
+                    config_dict[key] = val
+                except Exception:
+                    pass
+        if hasattr(self._optimizer, 'lrinv'):
+            config_dict.setdefault('lr_inv', self._optimizer.lrinv)
+        if hasattr(self._optimizer, 'lrvar'):
+            config_dict.setdefault('lr_var', self._optimizer.lrvar)
+
+        # Round-robin frame assignment
+        frame_lists = [[] for _ in range(n_gpus)]
+        for t in range(T):
+            frame_lists[t % n_gpus].append(t)
+
+        algo_cls  = type(self)
+        A_kwargs  = self._A.get_init_args()
+        proj_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+
+        self._workers          = []
+        self._worker_task_qs   = []
+        self._worker_result_qs = []
+        self._worker_meta = {
+            'vol_shape':   vol_shape,
+            'mp_shape':    mp_shape,
+            'frame_lists': frame_lists,
+            'n_gpus':      n_gpus,
+            'T':           T,
+        }
+
+        for w, dev_id in enumerate(self._A._devices):
+            # ctx.SimpleQueue() uses ForkingPickler (patched by torch.multiprocessing
+            # to support CUDA IPC) so CUDA tensors are transferred via IPC handles.
+            task_q   = ctx.SimpleQueue()
+            result_q = ctx.SimpleQueue()
+
+            init_dict = {
+                'project_root':    proj_root,
+                'device_id':       dev_id,
+                'my_frames':       frame_lists[w],
+                'A_init_args':     A_kwargs,
+                'y_shm_name':      y_shm.name,
+                'y_shape':         y_shape,
+                'x_shm_name':      x_shm.name,
+                'x_shape':         vol_shape,
+                'mp_shm_name':     mp_shm.name,
+                'mp_shape':        mp_shape,
+                'algo_cls_module': algo_cls.__module__,
+                'algo_cls_name':   algo_cls.__name__,
+                'config_dict':     config_dict,
+            }
+
+            proc = ctx.Process(target=_mp_worker_fn,
+                               args=(init_dict, task_q, result_q),
+                               daemon=True)
+            proc.start()
+            self._workers.append(proc)
+            self._worker_task_qs.append(task_q)
+            self._worker_result_qs.append(result_q)
+
+    def _teardown_workers(self):
+        if self._workers is None:
+            return
+        for tq in self._worker_task_qs:
+            try: tq.put(None)
+            except Exception: pass
+        for proc in self._workers:
+            proc.join(timeout=10)
+            if proc.is_alive():
+                proc.terminate()
+        for shm in self._shm_blocks:
+            try: shm.close(); shm.unlink()
+            except Exception: pass
+        self._workers    = None
+        self._shm_blocks = []
+
+    def __del__(self):
+        try:
+            self._teardown_workers()
+        except Exception:
+            pass
+
+    # ---------- core per-frame methods ----------
+
+    def update_frame(self, t):
+        _bench = getattr(self, '_bench_enabled', False)                                # [BENCH]
+        if _bench: _bt = _bench_time.perf_counter()                                    # [BENCH]
+        x_t = self._generate_xt_for_frame(t, requires_grad=True)
+        if _bench:                                                                      # [BENCH]
+            if isinstance(x_t, torch.Tensor): torch.cuda.synchronize(x_t.device)      # [BENCH]
+            self._bench_timings.setdefault('generate_xt', []).append(_bench_time.perf_counter() - _bt); _bt = _bench_time.perf_counter()  # [BENCH]
+        pred_t, grad_x_t = self.backward_upstream_grad(x_t, t)
+        if _bench:                                                                      # [BENCH]
+            _dev = grad_x_t.device if isinstance(grad_x_t, torch.Tensor) else self.device  # [BENCH]
+            torch.cuda.synchronize(_dev)                                               # [BENCH]
+            self._bench_timings.setdefault('upstream', []).append(_bench_time.perf_counter() - _bt); _bt = _bench_time.perf_counter()  # [BENCH]
+        self.backward_downstream_grad(x_t, grad_x_t, t)
+        if _bench:                                                                      # [BENCH]
+            torch.cuda.synchronize(self.device)                                        # [BENCH]
+            self._bench_timings.setdefault('downstream', []).append(_bench_time.perf_counter() - _bt)  # [BENCH]
+        if isinstance(self.prior, TemporalPrior):
+            self._x_cache[t] = x_t.detach() if isinstance(x_t, torch.Tensor) else x_t
+        return self.data_loss(pred_t, t)
+
+    def _generate_xt_for_frame(self, t, requires_grad=False):
+        x_t    = self.generate_xt(t, requires_grad=requires_grad)
+        target = self._A.device_for(t)
+        if isinstance(x_t, torch.Tensor) and str(x_t.device) != target:
+            x_t = x_t.to(target)
+        return x_t
+
+    # ---------- multi-GPU dispatch ----------
+
+    def update_batch(self, t_indices):
+        """
+        Run one gradient-accumulation batch.
+
+        Two-phase multi-GPU protocol
+        ----------------------------
+        Phase 1 ('compute'):  workers run update_frame for their frames,
+                              put GPU grad_x tensor in result_q via CUDA IPC.
+        Main receives, reduces on GPU using concurrent streams (no SHM reads).
+        Phase 2 ('apply', total_grad): main sends GPU tensor via task_q CUDA IPC;
+                              workers do P2P copy and call optimizer.step().
+
+        Single-GPU path is unchanged (sequential update_frame in main).
+        """
+        if isinstance(t_indices, torch.Tensor):
+            t_list = t_indices.tolist()
+        else:
+            t_list = list(np.asarray(t_indices).tolist())
+        t_list = [int(t) for t in t_list]
+
+        # --- single-GPU path (unchanged) ---
+        if len(self._A._devices) == 1:
+            losses = {t: self.update_frame(t) for t in t_list}
+            return sum(losses.values()) / max(1, len(t_list))
+
+        # --- multi-GPU path ---
+        if self._workers is None:
+            self._setup_workers()
+
+        meta        = self._worker_meta
+        frame_lists = meta['frame_lists']
+
+        # Determine which workers have assigned frames in t_list
+        active_workers = set()
+        for w, frames in enumerate(frame_lists):
+            if any(t in t_list for t in frames):
+                active_workers.add(w)
+
+        import time as _time
+        _t0 = _time.perf_counter()
+
+        # ---- Phase 1: signal workers to compute ----
+        # zero_grad() (called in step() before update_batch) freed total_grad
+        # from the previous step into main's caching allocator on GPU 0.
+        # ASTRA uses cudaMalloc which bypasses PyTorch's cache, so it would
+        # OOM if we don't flush the cache back to the CUDA driver first.
+        # Worker 0 shares GPU 0 with main — this is the critical call.
+        torch.cuda.empty_cache()
+        for w in active_workers:
+            self._worker_task_qs[w].put('compute')
+
+        # Collect results — each is (device_id, g_inv_gpu, variant_grads, frame_losses)
+        worker_results = []
+        for w in sorted(active_workers):
+            worker_results.append(self._worker_result_qs[w].get())
+
+        _t_phase1 = _time.perf_counter()
+
+        # ---- GPU reduce: sequential P2P copies to avoid peak-memory OOM ----
+        # Worker 0 and main both live on GPU 0.  Concurrent allocation of
+        # N × 504 MiB copies plus a clone exhausted GPU 0 in testing.
+        # Sequential accumulation keeps peak at 2 × 504 MiB (running total +
+        # one incoming copy) at the cost of serialising the P2P transfers.
+        # With NVLink the per-worker transfer is ~6 ms, so 4 workers sequential
+        # costs ~24 ms vs ~6 ms concurrent — an acceptable trade-off.
+        all_losses = {}
+        all_vgrads = {}
+        total_grad = None
+        for (_, g_inv_gpu, variant_grads, frame_losses) in worker_results:
+            all_losses.update(frame_losses)
+            all_vgrads.update(variant_grads)
+            if g_inv_gpu is not None:
+                # copy=True forces a new allocation even when the IPC tensor is
+                # already on self.device (worker 0 shares GPU 0 with main).
+                # Without it, .to() returns the IPC object itself, which cannot
+                # be re-sent via the Phase 2 task queue.
+                g = g_inv_gpu.to(self.device, copy=True)  # 504 MiB: one copy at a time
+                if total_grad is None:
+                    total_grad = g
+                else:
+                    total_grad.add_(g)
+                    del g                       # free immediately after accumulation
+
+        # Release all IPC handles now that every tensor has been consumed.
+        del worker_results
+
+        _t_reduce = _time.perf_counter()
+
+        # Set invariant and variant grads for main's optimizer.step()
+        self._optimizer.time_invariant_grads[0] = total_grad
+        for t, g_cpu in all_vgrads.items():
+            if g_cpu is not None:
+                self._optimizer.time_variant_grads[t] = [g_cpu.to(self.device)]
+
+        _t_prep = _time.perf_counter()
+
+        # ---- Phase 2: send total_grad to workers via CUDA IPC ----
+        for w in active_workers:
+            self._worker_task_qs[w].put(('apply', total_grad))
+        for w in active_workers:
+            self._worker_result_qs[w].get()
+
+        _t_phase2 = _time.perf_counter()
+        print(f"[Main] phase1={_t_phase1-_t0:.3f}s  "
+              f"reduce={_t_reduce-_t_phase1:.3f}s  "
+              f"prep={_t_prep-_t_reduce:.3f}s  "
+              f"phase2={_t_phase2-_t_prep:.3f}s  "
+              f"total={_t_phase2-_t0:.3f}s", flush=True)
+        if getattr(self, '_bench_enabled', False):                                     # [BENCH]
+            self._bench_timings.setdefault('phase1', []).append(_t_phase1 - _t0)      # [BENCH]
+            self._bench_timings.setdefault('reduce', []).append(_t_reduce - _t_phase1) # [BENCH]
+            self._bench_timings.setdefault('phase2', []).append(_t_phase2 - _t_prep)  # [BENCH]
+
+        avg_loss = float(np.mean([all_losses[t] for t in t_list]))
+        return avg_loss
+
+    # ---------- downstream gradient ----------
+
+    def backward_downstream_grad(self, x_t, grad_x_t, t):
+        grads_variant = [grad_x_t]
+        if self.variant_prior is not None and isinstance(self._optimizer, TSDOptimizer):
+            p_t = self._optimizer.time_variant_params[t]
+            if p_t:
+                g_phi = self.variant_prior.grad_phi_k(p_t[0], t, self)
+                grads_variant = [grad_x_t + g_phi]
+        self._optimizer.accumulate_grad(t, grads_invariant=[], grads_variant=grads_variant)
+        fb = getattr(self._optimizer, 'frame_buf', None)
+        if fb is not None:
+            fb[t].copy_(x_t)
+
+    def backward_upstream_grad(self, x_t, t):
+        A_t = self._A[t]
+        dev = self._A.device_for(t) if self.is_torch else None
+        y_t = self._y[t].to(dev, non_blocking=True) if self.is_torch else self._y[t]
+
+        with self.no_grad_ctx:
+            pred_t   = A_t(x_t)
+            residual = pred_t - y_t
+            grad_data = A_t.T(residual)
+            grad_data *= (2.0 / self.B)
+
+            grad_prior = self.prior.grad_x_t(x_t=x_t, t=t, algo=self)
+            grad_x_t   = grad_data + grad_prior
+        return pred_t, grad_x_t
+
+    def data_loss(self, pred_t, t):
+        dev = self._A.device_for(t) if self.is_torch else None
+        y_t = self._y[t].to(dev, non_blocking=True) if self.is_torch else self._y[t]
+
+        if self._data_loss_fn is not None:
+            if self.is_torch:
+                return float(self._data_loss_fn(
+                    pred_t.unsqueeze(0), y_t.unsqueeze(0)
+                ).detach().item())
+            return float(self._data_loss_fn(pred_t, y_t))
+
+        if self.is_torch:
+            diff = pred_t - y_t
+            return float(torch.mean(diff * diff).detach().item())
+
+        diff = pred_t - y_t
+        return float(np.mean(diff * diff, dtype=np.float64))
+
+    def total_loss(self, pred_t, x_t, t):
+        return self.data_loss(pred_t, t) + float(self.prior.loss_x_t(x_t=x_t, t=t, algo=self))
+
+    # ---------- drivers ----------
+
+    def get_opt_vars(self):
+        return self._opt_vars
+
+    def get_x_dyn(self):
+        return dynamic_data(
+            geometry=self._A.time_stacked_volume_geometry,
+            frame_fn=lambda t: self.generate_xt(t, requires_grad=False),
+        )
+
+    def run(self, num_steps):
+        for step in range(num_steps):
+            avg_loss, t_idx = self.step(step)
+        return self.get_x_dyn(), self.get_opt_vars()
+
+    def _select_indices(self):
+        is_bc = getattr(self._config, "is_batch_consistent_stepping", False)
+
+        if is_bc:
+            anchor = (
+                torch.randint(0, self.T, (1,), device=self.device).item()
+                if self.is_torch
+                else int(np.random.randint(0, self.T))
+            )
+            start = min(anchor, self.T - self.B)
+            end   = min(start + self.B, self.T)
+            return (torch.arange(start, end, device=self.device) if self.is_torch
+                    else np.arange(start, end, dtype=np.int64))
+
+        if self.is_torch:
+            return torch.randint(0, self.T, (self.B,), device=self.device)
+        return np.random.randint(0, self.T, size=(self.B,), dtype=np.int64)
+
+    def step(self, step_num):
+        t_idx = self._select_indices()
+
+        self._optimizer.zero_grad()
+        avg_loss = float(self.update_batch(t_idx))
+
+        # Invariant prior gradient (applied after workers have computed theirs)
+        if self.invariant_prior is not None and isinstance(self._optimizer, TSDOptimizer):
+            p_inv = self._optimizer.time_invariant_params
+            if p_inv:
+                g_theta = self.invariant_prior.grad_theta(p_inv[0], self)
+                self._optimizer.accumulate_grad(0, grads_invariant=[g_theta],
+                                                grads_variant=[])
+
+        # Main process applies optimizer step.
+        # For multi-GPU: time_invariant_grads[0] = total_grad (set in update_batch),
+        #                time_variant_grads[t]   = worker grads (set in update_batch).
+        # Workers already applied the same step in Phase 2, keeping x in sync.
+        _bench = getattr(self, '_bench_enabled', False)                                # [BENCH]
+        if _bench: _bt = _bench_time.perf_counter()                                    # [BENCH]
+        self._opt_vars = self._optimizer.step()
+        if _bench:                                                                      # [BENCH]
+            torch.cuda.synchronize(self.device)                                        # [BENCH]
+            self._bench_timings.setdefault('optim_step', []).append(_bench_time.perf_counter() - _bt)  # [BENCH]
+
+        self.loss_history.append(avg_loss)
+        self.log_status(step_num, avg_loss)
+        return avg_loss, t_idx
+
+    def evaluate(self, x_gt=None, metric_fn=None):
+        self.set_eval_mode()
+
+        with self.no_grad_ctx:
+            if is_dynamic_data(x_gt):
+                def frame_fn(t):
+                    xt = self.generate_xt(t, requires_grad=False)
+                    return xt.detach().cpu().numpy() if self.is_torch else xt
+                recon = dynamic_data(geometry=x_gt.geometry, frame_fn=frame_fn)
+                if metric_fn is None:
+                    return recon, None
+                return recon, metric_fn(recon, x_gt, T=self.T, algo=self)
+
+            frames = [self.generate_xt(t, requires_grad=False) for t in range(self.T)]
+            recon  = (torch.stack(frames, dim=0) if self.is_torch
+                      else np.stack(frames, axis=0))
+
+            if x_gt is None:
+                print("Ground truth not provided. Skipping metric computation.")
+                return recon, None
+            if metric_fn is None:
+                return recon, None
+            return recon, metric_fn(recon, x_gt, T=self.T, algo=self)
+
+    def log_status(self, step, loss):
+        if step % getattr(self._config, "save_period", 20) == 0:
+            print(f"[Step {step}] Loss: {loss:.4f}")

@@ -34,7 +34,10 @@ def tddip(A, y, config_path=None, config=None, x_gt=None, solver=None):
         config = load_config(config_path)
 
     torch.manual_seed(config.seed)
-    config.device = y.device if y.is_cuda else f"cuda:{config.gpu_num}" if torch.cuda.is_available() else "cpu"
+    if not hasattr(config, "device"):
+        config.device = y.device if y.is_cuda else torch.device(
+            "cuda" if torch.cuda.is_available() else "cpu"
+        )
     
     model = importlib.import_module(f"tsd_algorithms.models.{config.model.lower()}")
 
@@ -54,7 +57,7 @@ class TDDIPAlgorithm(TSDAlgorithm):
         self.config = config
         self.latent_dim = config.latent_dim
         
-        self.device = torch.device(f"cuda:{config.gpu_num}" if torch.cuda.is_available() else "cpu")
+        self.device = torch.device(config.device)
         # TODO: implement a function to select latent space given the type of the manifold (line, circle, helix) 
         # Designing the latent space self.z:
         
