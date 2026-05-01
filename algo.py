@@ -16,40 +16,32 @@ from tsd_algorithms.optim import TSDOptimizer, AdamTSDOptimizer
 # ---------------------------------------------------------------------------
 # Worker process function (module-level so it is picklable under 'spawn')
 # ---------------------------------------------------------------------------
-#
-# Design
-# ------
 # Each worker owns a contiguous slice of frames (round-robin assignment).
-# It keeps its own GPU-resident copies of ALL time-invariant params (e.g. x)
-# and the variant params for its assigned frames (e.g. motion_params[my_frames]).
+# It keeps its own GPU-resident copies of ALL time-invariant params
+# and the variant params for its assigned frames.
 #
-# x and motion_params are synced from SHM *once* at startup.
-# After that they evolve in lock-step with the main process via gradient updates.
+# time-invariant params and the variant params are synced from SHM once at startup.
+# After that they evolve in sync with the main process via gradient updates.
 #
 # CUDA IPC gradient exchange (no SHM for gradients):
 #
 #   Phase 1  ('compute')
 #     - zero_grad; run update_frame for each assigned frame
 #     - put (device_id, g_inv_gpu, variant_grads_cpu, frame_losses) in result_q
-#       (PyTorch ForkingPickler handles CUDA IPC — no D2H, no SHM write)
+#       (PyTorch ForkingPickler handles CUDA IPC without D2H and SHM write)
+#       Here main receives #device many tensors, launches concurrent H2D to GPU 0
+#       using separate CUDA streams. All PCIe links run in parallel.
 #
 #   Phase 2  ('apply', total_grad_tensor)
 #     - receive from task_q (IPC-mapped GPU tensor from main's device)
 #     - .to(dev) — GPU-to-GPU via PCIe P2P or system-memory staging
 #     - set as time_invariant_grads[0]; call optimizer.step()
+#       Here main puts total_grad in task_qs, workers receive and
+#       do concurrent .to(dev) on their own PCIe links
 #
-# Because all workers start from the same initial x and apply identical
-# total_grad each step, their x_local copies remain bit-identical to
-# the main process's x at all times.  No per-step x broadcast is needed.
-#
-# Expected IPC overhead (4 GPUs, 504 MB volume, PCIe without NVLink):
-#   Phase 1:  4 workers compute concurrently, then put GPU tensor in result_q
-#             main receives 4 tensors, launches concurrent H2D to GPU 0
-#             using separate CUDA streams → all 4 PCIe links run in parallel
-#             → ~40 ms (one-link bottleneck) vs ~280 ms SHM path
-#   Phase 2:  main puts total_grad in 4 task_qs; workers receive and
-#             do concurrent .to(dev) on their own PCIe links → ~40 ms
-#   Total IPC overhead: ~80 ms vs ~440 ms SHM path
+# Because all workers start from the same initial time-invariant params and apply identical
+# total_grad each step, their local time-invariant params copies remain identical to
+# the main process's time-invariant params at all times.  No per-step broadcast is needed.
 # ---------------------------------------------------------------------------
 
 def _mp_worker_fn(init_dict, task_q, result_q):
@@ -99,7 +91,7 @@ def _mp_worker_fn(init_dict, task_q, result_q):
 
     config_worker = SimpleNamespace(**init_dict['config_dict'])
     config_worker.device      = dev
-    config_worker.gpu_num     = device_id   # needed by TDDIPAlgorithm.__init__
+    config_worker.gpu_num     = device_id   # needed by TSDAlgorithm.__init__
     config_worker.istest      = False
     config_worker.batch_size  = A_worker.num_bins   # global T, not local slice
     config_worker.save_period = 10_000_000
@@ -146,7 +138,7 @@ def _mp_worker_fn(init_dict, task_q, result_q):
         shm.close()
 
     # Persistent GPU send buffer for Phase 1 gradient IPC — sized to hold the
-    # flat invariant gradient (one volume for MIRT, all NN grads for TDDIP).
+    # flat invariant gradient (e.g., one volume for MIRT, all NN grads for TDDIP).
     # Re-using the same allocation avoids per-step cudaMalloc/free and the
     # associated IPC cleanup races that prevent empty_cache() from working.
     grad_x_send_buf = torch.zeros(inv_numel, device=dev, dtype=torch.float32)
@@ -162,15 +154,6 @@ def _mp_worker_fn(init_dict, task_q, result_q):
         # ---- Phase 1: compute gradients --------------------------------
         if task == 'compute':
             algo._optimizer.zero_grad()
-            # Do NOT call empty_cache() here.  A global flush would evict the
-            # NN activation cache (~1.2 GB for TDDIP) that was built by the
-            # previous Phase 1's last backward and is still warm in the
-            # caching allocator.  Evicting it forces a cold cudaMalloc on
-            # frame 0 of this Phase 1 (~10 s overhead for Net3D at 128³).
-            # Equally, there is no per-frame empty_cache() inside update_frame
-            # (disabled via `if False`): tomosipo uses PyTorch's caching
-            # allocator for ASTRA I/O buffers, so sinogram blocks stay warm
-            # and are reused cheaply without any driver-level cudaMalloc.
             frame_losses = {}
             for t in my_frames:
                 x_t = algo._generate_xt_for_frame(t, requires_grad=True)
@@ -180,15 +163,11 @@ def _mp_worker_fn(init_dict, task_q, result_q):
                     algo._x_cache[t] = x_t.detach() if isinstance(x_t, torch.Tensor) else x_t
                 frame_losses[t] = algo.data_loss(pred_t, t)
 
-            # Synchronize before reading gradients — needed for correctness,
+            # Synchronize before reading gradients:
             # ensures all GPU work for all frames is complete before D2H copy.
             torch.cuda.synchronize(dev)
 
-            # Collect invariant gradient and copy into the persistent send
-            # buffer.  zero_grad releases p.grad / time_invariant_grads; no
-            # empty_cache is called at any point so the activation cache and
-            # sinogram blocks stay warm in the caching allocator for the next
-            # Phase 1.
+            # Collect invariant gradient and copy into the persistent send buffer. 
             g_flat = algo.get_time_invariant_grad_flat()
             grad_x_send_buf.copy_(g_flat)
             del g_flat
@@ -213,8 +192,8 @@ def _mp_worker_fn(init_dict, task_q, result_q):
             _, total_grad_ipc = task
 
             # Move total_grad from main's device to this worker's device.
-            # GPU-to-GPU via PCIe (or NVLink if available); uses PyTorch's
-            # caching allocator so no cudaMalloc on the hot path.
+            # GPU-to-GPU via PCIe, uses PyTorch's caching allocator so no 
+            # cudaMalloc on the hot path.
             total_grad_local = total_grad_ipc.to(dev)
             torch.cuda.synchronize(dev)
 
@@ -227,14 +206,10 @@ def _mp_worker_fn(init_dict, task_q, result_q):
             torch.cuda.synchronize(dev)
 
             # Release the grad tensor references.
-            # Do NOT call empty_cache() here: it would evict warm tensors from
-            # PyTorch's caching allocator (e.g. Net3D activations ~1.2 GB),
-            # forcing cold cudaMalloc on frame 0 of the next Phase 1.
             algo._optimizer.time_invariant_grads[0] = None
             del total_grad_local, total_grad_ipc
 
             result_q.put(device_id)
-
 
 # ---------------------------------------------------------------------------
 # TSDAlgorithm base class
@@ -311,7 +286,7 @@ class TSDAlgorithm(ABC):
     # ---------- flat parameter interface (used by multi-GPU protocol) ----------
     # Default implementations work for any algorithm whose learnable state is
     # fully described by self._optimizer.time_invariant_params and
-    # self._optimizer.time_variant_params.  Subclasses do NOT need to override.
+    # self._optimizer.time_variant_params. Subclasses do not need to override.
 
     def get_time_invariant_params_flat(self) -> torch.Tensor:
         """All time-invariant parameters as a single flat GPU tensor."""
@@ -457,13 +432,6 @@ class TSDAlgorithm(ABC):
             'T':           T,
         }
 
-        # Pre-allocated pinned CPU buffer and per-param metadata for async
-        # backup/restore of inv_params in _multi_gpu_batch.  The backup D2H
-        # (GPU → pinned) is issued non-blocking before signalling workers and
-        # completes (~50 ms for 512 MB) long before they finish (~1.75 s).
-        # The restore H2D (pinned → GPU) is issued non-blocking on a dedicated
-        # stream after collecting results so it overlaps with the reduce step
-        # (~193 ms), eliminating ~600 ms of blocking copies from phase1.
         inv_params_now = self._optimizer.time_invariant_params
         self._inv_param_shapes = [tuple(p.data.shape) for p in inv_params_now]
         self._inv_param_numels = [p.data.numel()       for p in inv_params_now]
@@ -527,23 +495,6 @@ class TSDAlgorithm(ABC):
 
     def update_frame(self, t):
         x_t = self._generate_xt_for_frame(t, requires_grad=True)
-        # NOTE: do NOT call empty_cache() between frames.
-        #
-        # tomosipo's TorchLink allocates ASTRA's input/output buffers (y_t,
-        # pred_t, residual, grad_x_t) via tensor.new_empty() — PyTorch's own
-        # caching allocator — NOT raw cudaMalloc.  ASTRA's only raw CUDA memory
-        # is internal texture arrays allocated via cudaMallocArray (a separate
-        # pool, unaffected by the caching allocator).
-        #
-        # Calling empty_cache() here evicts ~170 MB of sinogram-shaped blocks
-        # (freed by the previous frame's backward_upstream_grad) from PyTorch's
-        # cache back to the CUDA driver, then backward_upstream_grad immediately
-        # re-cudaMalloc()s the same amount.  Each eviction+realloc round-trip
-        # costs 0.3–0.6 s on a 16 GB GPU, making every frame ~1.5 s instead of
-        # ~0.5 s and reducing 4-GPU speedup from ~3.7× to ~1.4×.
-        #
-        # Leave the sinogram blocks in cache; they will be reused immediately by
-        # the next call to backward_upstream_grad (warm PyTorch allocation = 0 s).
         pred_t, grad_x_t = self.backward_upstream_grad(x_t, t)
         self.backward_downstream_grad(x_t, grad_x_t, t)
         if isinstance(self.prior, TemporalPrior):
@@ -579,15 +530,8 @@ class TSDAlgorithm(ABC):
         # Worker 0 shares GPU 0 with main; without this, GPU 0 carries two full
         # copies of the invariant params (main's + worker 0's) simultaneously.
         # For TDDIP at 512³ this causes ASTRA's cudaMallocArray to OOM because
-        # the two NN copies leave insufficient contiguous memory for the 512 MB
-        # texture array. For MIRT it saves 512 MB (the volume) on GPU 0.
-        #
-        # Async backup/restore (hides latency vs old blocking clone+copy):
-        #   D2H: launched non-blocking to pre-pinned buffer before signalling
-        #        workers; DMA (~50 ms for 512 MB) completes during their compute
-        #        (~1.75 s) — zero wall-clock cost.
-        #   H2D: launched non-blocking on a dedicated stream after workers finish;
-        #        overlaps with the reduce step (~193 ms) — also zero net cost.
+        # the two NN copies leave insufficient contiguous memory.
+
         inv_params  = self._optimizer.time_invariant_params
         inv_numels  = self._inv_param_numels   # saved at _setup_workers time
         inv_shapes  = self._inv_param_shapes
@@ -609,7 +553,7 @@ class TSDAlgorithm(ABC):
         for w in sorted(active_workers):
             worker_results.append(self._worker_result_qs[w].get())
 
-        # D2H is long done (workers took ~1.75 s; DMA took ~50 ms).
+        # TODO: D2H is long done but could this assumption cause bad consequences in some cases?
         # Launch async H2D restore on dedicated stream so it overlaps with reduce.
         with torch.cuda.stream(self._inv_restore_stream):
             inv_restored_flat = self._inv_backup_pinned.to(self.device,
@@ -617,13 +561,12 @@ class TSDAlgorithm(ABC):
 
         # ---- GPU reduce: concurrent P2P copies via separate CUDA streams ----
         # Each worker's gradient is copied to self.device in its own stream so
-        # all N PCIe/NVLink transfers happen in parallel.  This avoids the
-        # N×serial-transfer cost that caused the 4-GPU regression.
-        #
+        # all N PCIe/NVLink transfers happen in parallel.  
+        # 
         # Memory guard: if concurrent peak (N × inv_numel × 4 bytes) would
         # exceed 512 MiB on self.device, fall back to sequential to avoid OOM.
-        # This protects MIRT-scale volumes (504 MiB each) while letting TDDIP
-        # (small NN grads, typically < 100 MiB) use the concurrent path.
+        # This protects MIRT with large volumes while letting TDDIP
+        # (small NN grads) use the concurrent path.
         all_losses = {}
         all_vgrads = {}
 
@@ -665,7 +608,6 @@ class TSDAlgorithm(ABC):
                     del g
 
         # Wait for async H2D restore (started above), then assign params back.
-        # Restore is typically done by now (H2D ~50 ms < reduce ~193 ms).
         torch.cuda.current_stream(self.device).wait_stream(self._inv_restore_stream)
         offset = 0
         for p, shape, n in zip(inv_params, inv_shapes, inv_numels):

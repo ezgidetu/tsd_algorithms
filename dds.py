@@ -1,309 +1,222 @@
-"""
-Data-Driven Sampling (DDS) for Dynamic CT Reconstruction.
-
-Implements diffusion-based sampling with data consistency for time-series of 3D volumes.
-Uses smooth TV for z-direction regularization orthogonal to the xy diffusion prior.
-"""
+from types import SimpleNamespace
 
 import numpy as np
 import torch
-from types import SimpleNamespace
 
-from .algo import TSDAlgorithm
-from .optim import TSDOptimizer
-from .prior import SmoothSpatialTV
-from .models.load_model import load_diffusion_model
+from tsd_algorithms.algo import TSDAlgorithm
+from tsd_algorithms.models.load_model import load_diffusion_model
+from tsd_algorithms.optim import TSDOptimizer
+from tsd_algorithms.prior import SmoothSpatialTV
 
 
 def _dict_to_ns(d):
-    """Convert nested dict to SimpleNamespace for attribute access."""
     if isinstance(d, dict):
         return SimpleNamespace(**{k: _dict_to_ns(v) for k, v in d.items()})
-    elif isinstance(d, list):
-        return [_dict_to_ns(i) for i in d]
+    if isinstance(d, list):
+        return [_dict_to_ns(v) for v in d]
     return d
 
 
+def _beta_schedule(diffusion_cfg):
+    n = int(diffusion_cfg.num_diffusion_timesteps)
+    schedule = str(diffusion_cfg.beta_schedule).lower()
+
+    if schedule == "linear":
+        return np.linspace(diffusion_cfg.beta_start, diffusion_cfg.beta_end, n, dtype=np.float64)
+
+    if schedule == "cosine":
+        def alpha_bar(t):
+            return np.cos((t + 0.008) / 1.008 * np.pi / 2) ** 2
+
+        betas = []
+        for i in range(n):
+            t1 = i / n
+            t2 = (i + 1) / n
+            betas.append(min(1.0 - alpha_bar(t2) / alpha_bar(t1), 0.999))
+        return np.asarray(betas, dtype=np.float64)
+
+    raise NotImplementedError(f"Unknown beta schedule: {diffusion_cfg.beta_schedule}")
+
+
+def _time_pairs(diffusion_cfg, sampling_cfg):
+    n = int(diffusion_cfg.num_diffusion_timesteps)
+    n_sampling = int(sampling_cfg.T_sampling)
+    skip = max(n // n_sampling, 1)
+    times = list(range(0, n, skip))[:n_sampling]
+    times_next = [-1] + times[:-1]
+    return list(zip(reversed(times), reversed(times_next)))
+
+
 def dds(A, y, config, x_gt=None, solver=None):
-    """
-    Implements Decomposed Diffusion Sampling algorithm for dynamic CT[Chung, Hyungjin, Suhyeon Lee,
-    and Jong Chul Ye. "Decomposed diffusion sampler for accelerating large-scale inverse
-    problems." arXiv preprint arXiv:2303.05754 (2023).]
-
-    Adopted from: https://github.com/hyungjin-chung/DDS
-
-    Each frame is a 3D volume processed slice-by-slice with the diffusion model,
-    and TV regularization in the z-direction (orthogonal to xy diffusion prior).
-
-    Args:
-        A: tomosipo.DynamicOperator - Dynamic projection operator
-        y: torch.Tensor - Time series of projection data [T, ...]
-        config: dict - Configuration dictionary
-        x_gt: torch.Tensor or None - Ground truth for evaluation (optional)
-        solver: DDSAlgorithm or None - If None, create new solver; otherwise resume
-
-    Returns:
-        If solver was None: (recon, solver)
-        If solver was passed: recon
-    """
+    """Run or resume DDS using the shared TSDAlgorithm backbone."""
     if isinstance(config, dict):
         config = _dict_to_ns(config)
 
     torch.manual_seed(config.seed)
+    if not hasattr(config, "device"):
+        config.device = torch.device(
+            f"cuda:{getattr(config, 'gpu_num', 0)}" if torch.cuda.is_available() else "cpu"
+        )
 
     new_solver = solver is None
     if new_solver:
         solver = DDSAlgorithm(A, y, config)
 
     if not getattr(config, "istest", False):
-        x_dyn, _ = solver.run(solver.T_sampling)
-        return (x_dyn, solver) if new_solver else x_dyn
+        recon, _ = solver.run(solver.num_sampling_steps)
+        return (recon, solver) if new_solver else recon
 
     recon, metrics = solver.evaluate(x_gt)
     return (recon, metrics, solver) if new_solver else (recon, metrics)
 
+
 class DDSAlgorithm(TSDAlgorithm):
     def __init__(self, A, y, config):
-        # ========== Diffusion schedule ==========
-        self.num_diffusion_timesteps = config.diffusion.num_diffusion_timesteps
-        self.T_sampling = config.sampling.T_sampling
-        self.eta = config.sampling.eta
+        self.config = config
+        self.device = torch.device(config.device)
 
-        # Compute betas and alphas
-        if config.diffusion.beta_schedule == "linear":
-            betas = np.linspace(
-                config.diffusion.beta_start,
-                config.diffusion.beta_end,
-                self.num_diffusion_timesteps
-            )
-        elif config.diffusion.beta_schedule == "cosine":
-            def alpha_bar_fn(t):
-                return np.cos((t + 0.008) / 1.008 * np.pi / 2) ** 2
-            betas = []
-            for i in range(self.num_diffusion_timesteps):
-                t1 = i / self.num_diffusion_timesteps
-                t2 = (i + 1) / self.num_diffusion_timesteps
-                beta = 1 - alpha_bar_fn(t2) / alpha_bar_fn(t1)
-                betas.append(min(beta, 0.999))
-            betas = np.array(betas, dtype=np.float64)
-        else:
-            raise NotImplementedError(f"Beta schedule {config.diffusion.beta_schedule} not implemented")
+        betas = torch.from_numpy(_beta_schedule(config.diffusion)).float().to(self.device)
+        self.alphas_cumprod = torch.cumprod(1.0 - betas, dim=0)
+        self.time_pairs = _time_pairs(config.diffusion, config.sampling)
+        self.num_sampling_steps = len(self.time_pairs)
 
-        # ========== Setup TV prior (smooth, z-direction) ==========
-        lamb = getattr(config.sampling, 'lamb', 0.01)
-        tv_prior = SmoothSpatialTV(lam=lamb, axes='z')
+        self.model_batch_size = int(getattr(config.sampling, "model_batch_size", 1))
+        self.x = self._initial_noise(A.num_bins, tuple(A.domain_shape)[1:])
 
-        # ========== Initialize x_buf with noise (the "parameters") ==========
-        T_frames = A.num_bins
-        # A.domain_shape = (T_frames, D, H, W); per-frame volume is (D, H, W).
-        # The 2D diffusion model is applied slice-by-slice along depth.
-        vol_shape = tuple(A.domain_shape)[1:]      # (D, H, W)
-        self.model_batch_size = getattr(config.sampling, 'model_batch_size', vol_shape[0])
-        # Needed before super().__init__() since DDSOptimizer is constructed here
-        # and self.device is only set by the base class.
-        device = torch.device(f"cuda:{getattr(config, 'gpu_num', 0)}" if torch.cuda.is_available() else "cpu")
-
-        # Store x_buf on CPU (pinned for fast H2D).  T × vol_shape at float32
-        # easily exceeds GPU VRAM for large volumes (e.g. 32×512³ = 16 GB).
-        # Gradients are w.r.t. x_0 from generate_xt, never w.r.t. x_buf itself,
-        # so x_buf does not need to reside on the GPU between diffusion steps.
-        self.x_buf = torch.randn(T_frames, *vol_shape).pin_memory()  # [T, D, H, W] CPU pinned
-
-        # ========== Setup optimizer ==========
-        # x_buf slices are the time-variant parameters (one 3D volume per frame)
-        time_variant_params = [[self.x_buf[t]] for t in range(T_frames)]
         optimizer = DDSOptimizer(
-            time_variant_params=time_variant_params,
-            dds_algo=self,
-            device=device,
+            time_variant_params=[[self.x[t]] for t in range(A.num_bins)],
+            algo=self,
         )
 
-        # ========== Measurement normalization ==========
-        # Scale y so that the reconstruction lies in [0, 1] to match the diffusion
-        # model's training range.  Find y_scale via a normalized back-projection:
-        #   ones = torch.ones(vol_shape, device=device)
-        #   x_approx = A[0].T(y[0]) / A[0].T(A[0](ones)).clamp(min=1e-8)
-        #   y_scale = x_approx.max().item()
-        y_scale = getattr(config.sampling, 'y_scale', 1.0)
+        y_scale = float(getattr(config.sampling, "y_scale", 1.0))
         if y_scale != 1.0:
             y = y / y_scale
 
-        # ========== Initialize base class ==========
-        super().__init__(
-            A, y,
-            optimizer=optimizer,
-            prior=tv_prior,
-            data_loss=None,
-            config=config
+        prior = SmoothSpatialTV(
+            lam=getattr(config.sampling, "lamb", 0.0),
+            axes=getattr(config.sampling, "tv_axes", "z"),
         )
 
-        # Batch size = all frames (every diffusion step processes all frames)
+        super().__init__(
+            A,
+            y,
+            prior=prior,
+            optimizer=optimizer,
+            config=config,
+        )
         self.B = self.T
 
-        # ========== Diffusion model ==========
         self.model = load_diffusion_model(config.model, config.data, self.device)
+        self.model.eval()
         print(f"[DDS] Loaded diffusion prior from {config.model.ckpt_load_name}")
 
-        # ========== Alphas on device ==========
-        betas_t = torch.from_numpy(betas).float().to(self.device)
-        alphas = 1.0 - betas_t
-        self.alphas_cumprod = torch.cumprod(alphas, dim=0)
+    @staticmethod
+    def _initial_noise(num_frames, vol_shape):
+        x0 = torch.randn(*vol_shape, dtype=torch.float32)
+        return x0.unsqueeze(0).expand(num_frames, *vol_shape).clone()
 
-        # Create sampling schedule (subsample from full schedule)
-        skip = self.num_diffusion_timesteps // self.T_sampling
-        self.timesteps = list(range(0, self.num_diffusion_timesteps, skip))
-        self.timesteps_next = [-1] + self.timesteps[:-1]
-        self.timesteps = list(reversed(self.timesteps))
-        self.timesteps_next = list(reversed(self.timesteps_next))
-
-        self.gamma = getattr(config.sampling, 'gamma', 1.0)
-
-    def _select_indices(self):
-        """Process all frames in order at every diffusion step."""
-        return torch.arange(0, self.T, device=self.device)
+    def alpha(self, timestep, device=None):
+        device = self.device if device is None else device
+        if timestep < 0:
+            return torch.tensor(1.0, device=device)
+        return self.alphas_cumprod[timestep].to(device)
 
     def generate_xt(self, t, requires_grad=False):
-        """Tweedie denoising: apply 2D model slice-by-slice to 3D volume."""
-        if self._optimizer.current_diffusion_idx >= len(self.timesteps):
-            return self.x_buf[t].to(self.device)
+        del requires_grad
+        if self._optimizer.current_sampling_idx >= self.num_sampling_steps:
+            return self.x[t].to(self.device, non_blocking=True)
 
-        i = self.timesteps[self._optimizer.current_diffusion_idx]
-        D = self.x_buf.shape[1]
-        alpha_t = self.alphas_cumprod[i]
-        t_tensor = torch.tensor([i], device=self.device)
-        sqrt_alpha = torch.sqrt(alpha_t)
-        sqrt_one_minus_alpha = torch.sqrt(1 - alpha_t)
+        i, _ = self.time_pairs[self._optimizer.current_sampling_idx]
+        x_t = self.x[t].to(self.device, non_blocking=True)
+        return self._tweedie_estimate(x_t, i)
 
-        # Accumulate results on CPU to avoid holding two D×H×W GPU tensors
-        # simultaneously during the slice loop (saves ~1 GB peak GPU memory).
-        x_0_cpu = torch.empty_like(self.x_buf[t])  # CPU (D, H, W) float32
+    def _tweedie_estimate(self, x_t, diffusion_timestep):
+        alpha_t = self.alpha(diffusion_timestep, x_t.device)
+        sqrt_alpha_t = alpha_t.sqrt()
+        sqrt_one_minus_alpha_t = (1.0 - alpha_t).sqrt()
+
+        x0 = torch.empty_like(x_t)
+        t_batch = torch.empty(self.model_batch_size, device=x_t.device, dtype=torch.long)
+        use_fp16 = bool(getattr(self.config.model, "use_fp16", False))
 
         with torch.no_grad():
-            for s in range(0, D, self.model_batch_size):
-                e = min(s + self.model_batch_size, D)
-                # H2D only this slice batch — never the full volume
-                batch = self.x_buf[t, s:e].to(self.device, non_blocking=True).unsqueeze(1)
-                eps = self.model(batch, t_tensor.expand(e - s))
-                if eps.shape[1] == 2:                          # learned variance
-                    eps = eps[:, :1, :, :]
-                x_0_sl = (batch.squeeze(1) - sqrt_one_minus_alpha * eps.squeeze(1)) / sqrt_alpha
-                # Scale from diffusion space [-1, 1] to CT space [0, 1] in-place
-                x_0_sl.add_(1.0).div_(2.0)
-                x_0_cpu[s:e].copy_(x_0_sl, non_blocking=True)  # D2H immediately
+            for start in range(0, x_t.shape[0], self.model_batch_size):
+                stop = min(start + self.model_batch_size, x_t.shape[0])
+                batch = x_t[start:stop].unsqueeze(1)
+                model_in = batch.half() if use_fp16 else batch
+                t_cur = t_batch[:stop - start].fill_(diffusion_timestep)
 
-        # Release UNet skip-connection activations from the caching allocator so
-        # ASTRA can allocate its internal volume texture for forward projection.
-        torch.cuda.empty_cache()
-        # Load full x_0 to GPU once for ASTRA forward/backward projection
-        return x_0_cpu.to(self.device)
+                eps = self.model(model_in, t_cur)
+                if eps.shape[1] == 2:
+                    eps = eps[:, :1]
+                eps = eps.float().squeeze(1)
+
+                x0_diff = (batch.float().squeeze(1) - sqrt_one_minus_alpha_t * eps) / sqrt_alpha_t
+                x0[start:stop].copy_(((x0_diff + 1.0) / 2.0).clamp(0.0, 1.0))
+
+        return x0
+
+    def _select_indices(self):
+        if self.is_torch:
+            return torch.arange(self.T, device=self.device)
+        return np.arange(self.T, dtype=np.int64)
+
+    def set_eval_mode(self):
+        self.model.eval()
 
     def log_status(self, step, loss):
-        """Log progress with diffusion timestep info."""
         if step % getattr(self._config, "save_period", 20) == 0:
-            idx = self._optimizer.current_diffusion_idx
-            total_steps = len(self.timesteps)
-            i = self.timesteps[idx] if idx < total_steps else 0
-            print(f"[DDS] Step {step}, Diffusion {idx}/{total_steps} (t={i}), Loss: {loss:.6f}")
+            idx = self._optimizer.current_sampling_idx
+            total = self.num_sampling_steps
+            print(f"[DDS] Step {step}, diffusion {idx}/{total}, loss={loss:.6f}")
 
 
 class DDSOptimizer(TSDOptimizer):
-    """
-    Optimizer for DDS: each step() applies DC correction + DDIM transition
-    to all frames using stored x_0 estimates and gradients.
-    """
-
-    def __init__(self, time_variant_params, dds_algo, device):
+    def __init__(self, time_variant_params, algo):
         super().__init__(
             time_invariant_params=[],
-            time_variant_params=time_variant_params
+            time_variant_params=time_variant_params,
         )
-        self.dds_algo = dds_algo
-        self._device = device
-        self.current_diffusion_idx = 0
-        # frame_buf stores Tweedie x_0 estimates on CPU (same reasoning as x_buf).
-        # algo.py fills it via fb[t].copy_(x_t) — a D2H transfer per frame.
-        # DDSOptimizer.step() moves each frame to GPU individually for the DDIM update.
-        self._init_frame_buf(
-            dds_algo.x_buf.shape[1:],
-            device="cpu",
-            dtype=dds_algo.x_buf.dtype,
-        )
-        # grad_buf stores per-frame data-consistency gradients on pinned CPU memory.
-        # Without this, accumulate_grad() would clone each 512 MB GPU grad tensor,
-        # filling T × 512 MB = 16 GB of GPU VRAM before optimizer.step() can clear them.
-        T_frames = dds_algo.x_buf.shape[0]
-        self._grad_buf = torch.zeros(T_frames, *dds_algo.x_buf.shape[1:]).pin_memory()
-        # noise_buf stays on GPU: added to x_next (GPU tensor) inside step()
-        self._noise_buf = torch.empty(*dds_algo.x_buf.shape[1:], device=device)
-        self._apply_noise = False
-
-    def accumulate_grad(self, t, grads_invariant, grads_variant):
-        """Copy gradient from GPU to pinned CPU immediately to avoid GPU accumulation."""
-        if grads_variant and grads_variant[0] is not None:
-            g = grads_variant[0]
-            if isinstance(g, torch.Tensor):
-                self._grad_buf[t].copy_(g)  # blocking D2H — CPU buf must be ready before step()
-            else:
-                self._grad_buf[t].fill_(g)
-        # Point time_variant_grads at the CPU slice (not a GPU clone).
-        self.time_variant_grads[t] = [self._grad_buf[t]]
+        self.algo = algo
+        self.current_sampling_idx = 0
+        self.gamma = float(getattr(algo.config.sampling, "gamma", 1.0))
+        self.eta = float(getattr(algo.config.sampling, "eta", 0.0))
+        self._init_frame_buf(algo.x.shape[1:], device="cpu", dtype=algo.x.dtype)
 
     def step(self):
-        """Apply DC correction + DDIM transition for all frames, then advance."""
-        if self.current_diffusion_idx >= len(self.dds_algo.timesteps):
+        if self.current_sampling_idx >= self.algo.num_sampling_steps:
             return self.time_variant_params
 
-        i = self.dds_algo.timesteps[self.current_diffusion_idx]
-        j = self.dds_algo.timesteps_next[self.current_diffusion_idx]
-        alpha_t = self.dds_algo.alphas_cumprod[i]
+        i, j = self.algo.time_pairs[self.current_sampling_idx]
+        shared_noise = None
+        if self.eta > 0.0 and j >= 0:
+            shared_noise = torch.randn_like(self.algo.x[0])
 
         with torch.no_grad():
             for t in range(self.T):
                 if self.time_variant_grads[t] is None:
                     continue
-                dev = self._device
-                x_0 = self.frame_buf[t].to(dev, non_blocking=True)         # CPU pinned → GPU
-                grad = self.time_variant_grads[t][0].to(dev, non_blocking=True)  # CPU pinned → GPU
-                x_t = self.dds_algo.x_buf[t].to(dev, non_blocking=True)    # CPU pinned → GPU
 
-                # DC correction in CT space [0, 1] (x_0 from frame_buf is in [0, 1])
-                grad_norm = torch.norm(grad)
-                x_0_dc = x_0 - self.dds_algo.gamma * grad / grad_norm.clamp(min=1e-8)
+                device = torch.device(self.algo._A.device_for(t))
+                x0 = self.frame_buf[t].to(device, non_blocking=True)
+                grad = self.time_variant_grads[t][0].to(device, non_blocking=True)
+                x0 = (x0 - self.gamma * grad).clamp(0.0, 1.0)
 
-                # Scale corrected estimate back to diffusion space [-1, 1] for DDIM
-                x_0_dc_diff = x_0_dc * 2.0 - 1.0
-
-                # DDIM transition (x_t / x_buf lives in diffusion space [-1, 1]).
-                # At the final step (j < 0) store CT-space x_0_dc [0,1] directly —
-                # x_buf is only read back via generate_xt after all steps complete,
-                # so the diffusion-space invariant no longer applies.
                 if j < 0:
-                    x_next = x_0_dc  # CT space [0, 1] — final reconstruction
+                    x_next = x0
                 else:
-                    alpha_j = self.dds_algo.alphas_cumprod[j]
-                    eps = (x_t - torch.sqrt(alpha_t) * x_0_dc_diff) / torch.sqrt(1 - alpha_t)
-                    sigma = (self.dds_algo.eta
-                             * torch.sqrt((1 - alpha_j) / (1 - alpha_t))
-                             * torch.sqrt(1 - alpha_t / alpha_j))
-                    direction_coeff = (1 - alpha_j - sigma**2).clamp(min=0.0)
-                    x_next = (torch.sqrt(alpha_j) * x_0_dc_diff
-                              + torch.sqrt(direction_coeff) * eps)
-                    if sigma > 0 and self._apply_noise:
-                        x_next = x_next + sigma * self._noise_buf
+                    x_t = self.algo.x[t].to(device, non_blocking=True)
+                    x0_diff = x0 * 2.0 - 1.0
+                    alpha_t = self.algo.alpha(i, device)
+                    alpha_next = self.algo.alpha(j, device)
 
-                self.dds_algo.x_buf[t].copy_(x_next.cpu())  # D2H back to pinned CPU buf
+                    eps = (x_t - alpha_t.sqrt() * x0_diff) / (1.0 - alpha_t).sqrt().clamp(min=1e-8)
+                    noise = shared_noise.to(device, non_blocking=True) if shared_noise is not None else 0.0
+                    c1 = (1.0 - alpha_next).sqrt() * self.eta
+                    c2 = (1.0 - alpha_next).sqrt() * ((1.0 - self.eta ** 2) ** 0.5)
+                    x_next = alpha_next.sqrt() * x0_diff + c1 * noise + c2 * eps
 
-        self.current_diffusion_idx += 1
+                self.algo.x[t].copy_(x_next.detach().cpu())
+
+        self.current_sampling_idx += 1
         return self.time_variant_params
-
-    def zero_grad(self):
-        """Clear grads; fill noise buffer in-place if needed for this step."""
-        super().zero_grad()
-        if self.current_diffusion_idx < len(self.dds_algo.timesteps):
-            j = self.dds_algo.timesteps_next[self.current_diffusion_idx]
-            self._apply_noise = self.dds_algo.eta > 0 and j >= 0
-            if self._apply_noise:
-                self._noise_buf.normal_()
-        else:
-            self._apply_noise = False
-
