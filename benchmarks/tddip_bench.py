@@ -15,9 +15,10 @@ class BenchTDDIPAlgorithm(BenchTSDAlgorithm, TDDIPAlgorithm):
     """TDDIPAlgorithm with timing instrumentation.
 
     MRO: BenchTDDIPAlgorithm → BenchTSDAlgorithm → TDDIPAlgorithm → TSDAlgorithm
-    BenchTSDAlgorithm overrides _single_gpu_batch, _multi_gpu_batch, _optimizer_step,
-    and _setup_workers; TDDIPAlgorithm provides generate_xt, backward_downstream_grad,
-    and all other algorithm-specific methods.
+
+    BenchTSDAlgorithm times _single_gpu_batch, _multi_gpu_batch, and hidden_step.
+    TDDIPAlgorithm provides prior_map, downstream_grads, and all other
+    algorithm-specific methods.
     """
     pass
 
@@ -44,7 +45,7 @@ def tddip_bench(A, y, config_path=None, config=None, x_gt=None, solver=None):
 
     torch.manual_seed(config.seed)
     if not hasattr(config, "device"):
-        config.device = y.device if y.is_cuda else torch.device(
+        config.device = y.device if isinstance(y, torch.Tensor) and y.is_cuda else torch.device(
             "cuda" if torch.cuda.is_available() else "cpu"
         )
 
@@ -58,5 +59,5 @@ def tddip_bench(A, y, config_path=None, config=None, x_gt=None, solver=None):
         recon = solver.run(config.n_iter)
         return (recon, solver) if new_solver else recon
 
-    out = solver.evaluate(x_gt)
-    return (recon, out, solver) if new_solver else (recon, out)
+    recon, metrics = solver.evaluate(x_gt)
+    return (recon, metrics, solver) if new_solver else (recon, metrics)

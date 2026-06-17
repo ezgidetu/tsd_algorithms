@@ -1,0 +1,31 @@
+seed: 0
+
+# Model configuration
+model: "basicnet3d"
+ndim: 3
+latent_dim: 64
+hidden_dim: 512
+style_size: 16          # 16 × up_factor(32) = 512 → fits target_shape exactly
+depth: 0
+Nr: 1
+ndf: 4                  # reduced from 64: ndf=4 keeps 512³ feature maps ~2 GB each
+input_nch: 1
+output_nch: 1
+need_bias: false
+up_factor: 32           # 5 upsampling stages (same depth as tddip3d.yaml)
+upsample_mode: "trilinear"
+target_shape: [512, 512, 512]
+
+# Optimization
+lr: 0.0001
+n_iter: 5
+is_batch_consistent_stepping: true
+
+# Logging/checkpoints
+save_period: 10
+ckpt_root: "./logs/"
+memo: ""
+
+# Modes
+noPLOT: false
+istest: false

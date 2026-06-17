@@ -4,10 +4,10 @@ import yaml
 import imwip
 
 from types import SimpleNamespace
-from tsd_algorithms.optim import SimpleGDOptimizer
+from tsd_algorithms.optim import GDOptimizer
 from tsd_algorithms.algo import TSDAlgorithm 
 
-def load_config(path): # TODO: will go to utils.py
+def load_config(path):
     with open(path) as f:
         cfg = yaml.safe_load(f)
     return SimpleNamespace(**cfg)
@@ -52,7 +52,7 @@ def mirt_imwip(A, y, M, config_path, x_gt=None, solver=None):
         return (recon, opt_vars, solver) if new_solver else (recon, opt_vars)
     else:
         metric_fn = getattr(opt, "metric_fn", None)
-        recon, opt_vars, metrics = solver.evaluate(x_gt=x_gt, metric_fn=metric_fn)  
+        (recon, opt_vars), metrics = solver.evaluate(x_gt=x_gt, metric_fn=metric_fn)
         return (recon, opt_vars, metrics, solver) if new_solver else (recon, opt_vars, metrics)
 
 
@@ -83,21 +83,14 @@ class MIRTImWIPAlgorithm(TSDAlgorithm):
                 (A.num_bins, n_motion_params), dtype=np.float32
             )
 
-        optimizer = SimpleGDOptimizer(
+        optimizer = GDOptimizer(
             time_invariant_params=[self.x],
             time_variant_params=[[self.motion_params[t]] for t in range(A.num_bins)],
             learning_rate_inv=getattr(config, "lr_inv", 1e-2),
             learning_rate_var=getattr(config, "lr_var", 1e-5),
         )
 
-        super().__init__(
-            A,
-            y,
-            prior=None,
-            data_loss=None,
-            optimizer=optimizer,
-            config=config,
-        )
+        super().__init__(A, y, optimizer=optimizer, config=config)
 
     def _to_numpy(self, t: torch.Tensor) -> np.ndarray:
         """Detach and move tensor to CPU numpy. No-op for numpy arrays."""
@@ -105,14 +98,15 @@ class MIRTImWIPAlgorithm(TSDAlgorithm):
             return t.detach().cpu().numpy()
         return np.asarray(t)
 
-    def generate_xt(self, t, requires_grad=False):
+    def prior_map(self, t, state=None, requires_grad=False):
         """
-        Generate frame x_t from current x and motion_params.
+        Evaluate the frame-wise prior map from current x and motion_params.
 
         Returns:
             - torch.Tensor on self.device if backend is torch
             - np.ndarray if backend is numpy
         """
+        del state, requires_grad
         # imwip operators expect numpy; convert motion_params if needed
         mp_np = self._to_numpy(self.motion_params)
         M_cur = self.M_fn(mp_np)
@@ -121,12 +115,12 @@ class MIRTImWIPAlgorithm(TSDAlgorithm):
         if self.is_torch:
             x_np  = self._to_numpy(self.x)
             xt_np = np.asarray(M_t @ x_np, dtype=np.float32)
-            return torch.from_numpy(xt_np).view(*self.shape).to(self.device)
+            return torch.from_numpy(xt_np).view(*self.shape).to(self.device), None
 
         xt_flat = np.asarray(M_t @ self.x, dtype=np.float32)
-        return xt_flat.reshape(self.shape)
+        return xt_flat.reshape(self.shape), None
 
-    def backward_downstream_grad(self, x_t, grad_x_t, t):
+    def downstream_grads(self, x_t, grad_x_t, t):
         mp_np = self._to_numpy(self.motion_params)
         M_cur = self.M_fn(mp_np)
         M_t   = M_cur.ops[t]
@@ -152,18 +146,9 @@ class MIRTImWIPAlgorithm(TSDAlgorithm):
 
         self._optimizer.accumulate_grad(t, [grad_x0], [grad_param])
     
-    def set_eval_mode(self):
-        pass
+    def get_opt_vars(self):
+        return self.x, self.motion_params
 
     def evaluate(self, x_gt=None, metric_fn=None):
-        _recon, metrics = super().evaluate(x_gt=x_gt, metric_fn=metric_fn)
-
-        if self.is_torch:
-            x0 = self.x.detach().clone()
-            motion = self.motion_params.detach().clone()
-        else:
-            x0 = self.x.copy()
-            motion = self.motion_params.copy()
-
-        return (x0, motion), metrics
-
+        _, metrics = super().evaluate(x_gt=x_gt, metric_fn=metric_fn)
+        return self.get_opt_vars(), metrics

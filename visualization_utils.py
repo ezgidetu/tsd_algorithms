@@ -3,31 +3,44 @@ import matplotlib.pyplot as plt
 from matplotlib import animation
 from IPython.display import HTML, Image, display
 import imageio
-
-def center_slices_montage(vol3d, title=None, save_path=None, cmap="gray"):
+#TODO:  a stale pip mkl-fft 2.1.2 remains in the env (inert with PyPI numpy, but worth removing next time you touch the env). Also noted in memory that visualization_utils.py is temporary and slated for removal whenever you say so.
+def center_slices_montage(
+    vol3d,
+    title=None,
+    save_path=None,
+    cmap="gray",
+    vmin=None,
+    vmax=None,
+    slice_titles=True,
+    wspace=0.02,
+    pad_inches=0.02,
+):
     """Show/save 3 orthogonal central slices from (Nz, Ny, Nx) volume."""
     assert vol3d.ndim == 3, "Expected (Nz, Ny, Nx)"
     Nz, Ny, Nx = vol3d.shape
     cz, cy, cx = Nz // 2, Ny // 2, Nx // 2
 
-    fig, axs = plt.subplots(1, 3, figsize=(12, 4))
+    fig, axs = plt.subplots(1, 3, figsize=(9, 3), gridspec_kw={"wspace": wspace})
     
-    axs[0].imshow(vol3d[cz, :, :], origin="upper", cmap=cmap)
-    axs[0].set_title("Z-center (XY plane)")
+    axs[0].imshow(vol3d[cz, :, :], origin="upper", cmap=cmap, vmin=vmin, vmax=vmax)
+    if slice_titles:
+        axs[0].set_title("Z-center (XY plane)")
     
-    axs[1].imshow(vol3d[:, cy, :], origin="upper", cmap=cmap)
-    axs[1].set_title("Y-center (XZ plane)")
+    axs[1].imshow(vol3d[:, cy, :], origin="upper", cmap=cmap, vmin=vmin, vmax=vmax)
+    if slice_titles:
+        axs[1].set_title("Y-center (XZ plane)")
     
-    axs[2].imshow(vol3d[:, :, cx], origin="upper", cmap=cmap)
-    axs[2].set_title("X-center (YZ plane)")
+    axs[2].imshow(vol3d[:, :, cx], origin="upper", cmap=cmap, vmin=vmin, vmax=vmax)
+    if slice_titles:
+        axs[2].set_title("X-center (YZ plane)")
     
     for ax in axs:
         ax.axis("off")
     if title:
         fig.suptitle(title, fontsize=12)
-    fig.tight_layout()
+    fig.subplots_adjust(left=0, right=1, bottom=0, top=0.9 if title else 1, wspace=wspace)
     if save_path:
-        fig.savefig(save_path, dpi=150, bbox_inches="tight")
+        fig.savefig(save_path, dpi=150, bbox_inches="tight", pad_inches=pad_inches)
         plt.close(fig)
     else:
         plt.show()
@@ -358,4 +371,3 @@ def log_metrics(label, avg_psnr, avg_ssim, log_path="performancelog.json"):
 
     with open(log_path, "w") as f:
         json.dump(logs, f, indent=2)        
-

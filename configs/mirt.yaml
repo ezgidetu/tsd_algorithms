@@ -4,8 +4,8 @@ gpu_num: 0
 # Optimization
 lr_inv: 1.0e-5
 lr_var: 5.0e-5
-n_iter: 5
-is_batch_consistent_stepping: true
+n_iter: 200
+frame_sampling: ordered
 
 # Logging
 save_period: 10

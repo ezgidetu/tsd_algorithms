@@ -1,227 +1,56 @@
-from abc import ABC, abstractmethod
-from multiprocessing.shared_memory import SharedMemory
-import torch.multiprocessing as _mp
-import importlib
-import os
-
 import numpy as np
 import torch
 
-
 from tomosipo_dynamic.DynamicData import dynamic_data, is_dynamic_data
-from tsd_algorithms.prior import ZeroPrior, TemporalPrior
-from tsd_algorithms.optim import TSDOptimizer, AdamTSDOptimizer
+from tsd_algorithms.parallel import MultiGPUMixin
+from tsd_algorithms.optim import TSDOptimizer, AdamOptimizer
 
-
-# ---------------------------------------------------------------------------
-# Worker process function (module-level so it is picklable under 'spawn')
-# ---------------------------------------------------------------------------
-# Each worker owns a contiguous slice of frames (round-robin assignment).
-# It keeps its own GPU-resident copies of ALL time-invariant params
-# and the variant params for its assigned frames.
-#
-# time-invariant params and the variant params are synced from SHM once at startup.
-# After that they evolve in sync with the main process via gradient updates.
-#
-# CUDA IPC gradient exchange (no SHM for gradients):
-#
-#   Phase 1  ('compute')
-#     - zero_grad; run update_frame for each assigned frame
-#     - put (device_id, g_inv_gpu, variant_grads_cpu, frame_losses) in result_q
-#       (PyTorch ForkingPickler handles CUDA IPC without D2H and SHM write)
-#       Here main receives #device many tensors, launches concurrent H2D to GPU 0
-#       using separate CUDA streams. All PCIe links run in parallel.
-#
-#   Phase 2  ('apply', total_grad_tensor)
-#     - receive from task_q (IPC-mapped GPU tensor from main's device)
-#     - .to(dev) — GPU-to-GPU via PCIe P2P or system-memory staging
-#     - set as time_invariant_grads[0]; call optimizer.step()
-#       Here main puts total_grad in task_qs, workers receive and
-#       do concurrent .to(dev) on their own PCIe links
-#
-# Because all workers start from the same initial time-invariant params and apply identical
-# total_grad each step, their local time-invariant params copies remain identical to
-# the main process's time-invariant params at all times.  No per-step broadcast is needed.
-# ---------------------------------------------------------------------------
-
-def _mp_worker_fn(init_dict, task_q, result_q):
-    """
-    Persistent worker — one per GPU.
-
-    SHM layout (one-time init only)
-    ----------
-    inv_shm        (inv_numel,)       main → workers  ONE-TIME init
-    var_shm        (var_numel,)       main → workers  ONE-TIME init
-    y_shm          (T, *proj_shape)   constant        one-time init
-
-    Gradient exchange uses CUDA IPC via torch.multiprocessing queues.
-    Result tuple: (device_id, grad_x_send_buf, variant_grads, frame_losses)
-    """
-    import sys
-    sys.path.insert(0, init_dict['project_root'])
-
-    import torch
-    import numpy as np
-    from multiprocessing.shared_memory import SharedMemory
-    from types import SimpleNamespace
-    from tomosipo_dynamic.DynamicOperator import dynamicoperator
-
-    device_id   = init_dict['device_id']
-    my_frames   = init_dict['my_frames']
-    A_kwargs    = init_dict['A_init_args']
-    inv_numel   = init_dict['inv_numel']
-    var_numel   = init_dict['var_numel']
-    y_shape     = tuple(init_dict['y_shape'])
-
-    # --- attach to one-time init shared memory ---
-    y_shm   = SharedMemory(name=init_dict['y_shm_name'])
-    inv_shm = SharedMemory(name=init_dict['inv_shm_name'])
-    var_shm = SharedMemory(name=init_dict['var_shm_name'])
-
-    y_arr   = np.ndarray(y_shape,              dtype=np.float32, buffer=y_shm.buf)
-    inv_arr = np.ndarray((inv_numel,),         dtype=np.float32, buffer=inv_shm.buf)
-    var_arr = np.ndarray((max(var_numel, 1),), dtype=np.float32, buffer=var_shm.buf)
-
-    # --- reconstruct operator and algorithm on this GPU ---
-    dev = torch.device(f'cuda:{device_id}')
-    A_worker = dynamicoperator(**A_kwargs, devices=[device_id])
-
-    y_np = np.array(y_arr, dtype=np.float32)
-    y_tensor = torch.from_numpy(y_np).pin_memory()
-
-    config_worker = SimpleNamespace(**init_dict['config_dict'])
-    config_worker.device      = dev
-    config_worker.gpu_num     = device_id   # needed by TSDAlgorithm.__init__
-    config_worker.istest      = False
-    config_worker.batch_size  = A_worker.num_bins   # global T, not local slice
-    config_worker.save_period = 10_000_000
-
-    mod       = importlib.import_module(init_dict['algo_cls_module'])
-    algo_cls  = getattr(mod, init_dict['algo_cls_name'])
-
-    # Detect whether algo_cls.__init__ expects a `model` module argument
-    # (e.g. TDDIPAlgorithm). If so, import the model module by name and
-    # pass it — all without any algorithm-specific code in subclasses.
-    import inspect as _inspect
-    _init_params = list(_inspect.signature(algo_cls.__init__).parameters)
-    if 'model' in _init_params:
-        _model_name = getattr(config_worker, 'model', None)
-        if _model_name is None:
-            raise RuntimeError(
-                f"{algo_cls.__name__}.__init__ requires 'model' but "
-                "'config.model' is not set in config_dict"
-            )
-        _model_mod = importlib.import_module(
-            f"tsd_algorithms.models.{_model_name.lower()}"
-        )
-        algo = algo_cls(A_worker, y_tensor, _model_mod, config_worker)
-    else:
-        algo = algo_cls(A_worker, y_tensor, config_worker)
-
-    # ------------------------------------------------------------------
-    # One-time init: sync invariant params and variant tensors from SHM → GPU.
-    # Uses the flat-param interface so this works for both a single volume
-    # (MIRT) and a collection of NN weight tensors (TDDIP) without any
-    # algorithm-specific code here.
-    # ------------------------------------------------------------------
-    inv_cpu = torch.from_numpy(np.array(inv_arr, dtype=np.float32))
-    algo.set_time_invariant_params_flat(inv_cpu.to(dev))
-    torch.cuda.synchronize(dev)
-
-    if var_numel > 0:
-        var_cpu = torch.from_numpy(np.array(var_arr[:var_numel], dtype=np.float32))
-        algo.set_time_variant_params_flat(var_cpu)
-        torch.cuda.synchronize(dev)
-
-    # Release SHM handles (init data fully consumed; main owns/unlinks them)
-    for shm in (y_shm, inv_shm, var_shm):
-        shm.close()
-
-    # Persistent GPU send buffer for Phase 1 gradient IPC — sized to hold the
-    # flat invariant gradient (e.g., one volume for MIRT, all NN grads for TDDIP).
-    # Re-using the same allocation avoids per-step cudaMalloc/free and the
-    # associated IPC cleanup races that prevent empty_cache() from working.
-    grad_x_send_buf = torch.zeros(inv_numel, device=dev, dtype=torch.float32)
-
-    # ------------------------------------------------------------------
-    # Main loop
-    # ------------------------------------------------------------------
-    while True:
-        task = task_q.get()
-        if task is None:            # shutdown
-            break
-
-        # ---- Phase 1: compute gradients --------------------------------
-        if task == 'compute':
-            algo._optimizer.zero_grad()
-            frame_losses = {}
-            for t in my_frames:
-                x_t = algo._generate_xt_for_frame(t, requires_grad=True)
-                pred_t, grad_x_t = algo.backward_upstream_grad(x_t, t)
-                algo.backward_downstream_grad(x_t, grad_x_t, t)
-                if isinstance(algo.prior, TemporalPrior):
-                    algo._x_cache[t] = x_t.detach() if isinstance(x_t, torch.Tensor) else x_t
-                frame_losses[t] = algo.data_loss(pred_t, t)
-
-            # Synchronize before reading gradients:
-            # ensures all GPU work for all frames is complete before D2H copy.
-            torch.cuda.synchronize(dev)
-
-            # Collect invariant gradient and copy into the persistent send buffer. 
-            g_flat = algo.get_time_invariant_grad_flat()
-            grad_x_send_buf.copy_(g_flat)
-            del g_flat
-            algo._optimizer.zero_grad(set_to_none=True)
-
-            # Variant grads: small (T × n_mp floats) — send as CPU tensors.
-            # For algorithms with no variant grads (e.g. TDDIP where z is not
-            # tracked through time_variant_grads), skip collection entirely.
-            variant_grads = {}
-            if algo._optimizer.time_variant_grads:
-                for t in my_frames:
-                    g_var = algo._optimizer.time_variant_grads[t]
-                    if g_var is not None and len(g_var) > 0 and g_var[0] is not None:
-                        variant_grads[t] = g_var[0].detach().cpu()
-                    else:
-                        variant_grads[t] = None
-
-            result_q.put((device_id, grad_x_send_buf, variant_grads, frame_losses))
-
-        # ---- Phase 2: apply total gradient update ----------------------
-        elif isinstance(task, tuple) and task[0] == 'apply':
-            _, total_grad_ipc = task
-
-            # Move total_grad from main's device to this worker's device.
-            # GPU-to-GPU via PCIe, uses PyTorch's caching allocator so no 
-            # cudaMalloc on the hot path.
-            total_grad_local = total_grad_ipc.to(dev)
-            torch.cuda.synchronize(dev)
-
-            # Install the all-reduced gradient and step the optimizer.
-            # set_time_invariant_grad_flat writes both time_invariant_grads[i] (for
-            # SimpleGDOptimizer) and p.grad (for AdamTSDOptimizer) so both
-            # optimizer types work without any algorithm-specific logic.
-            algo.set_time_invariant_grad_flat(total_grad_local)
-            algo._optimizer.step()
-            torch.cuda.synchronize(dev)
-
-            # Release the grad tensor references.
-            algo._optimizer.time_invariant_grads[0] = None
-            del total_grad_local, total_grad_ipc
-
-            result_q.put(device_id)
 
 # ---------------------------------------------------------------------------
 # TSDAlgorithm base class
 # ---------------------------------------------------------------------------
+# The three maps Ψ (prior_map), 
+# Γ (data_consistency_map = upstream_grads + downstream_grads)
+# and H (hidden_step), plus drivers.  All worker-process / gradient-exchange
+# machinery lives in parallel.py (MultiGPUMixin).
+# ---------------------------------------------------------------------------
 
-class TSDAlgorithm(ABC):
+# Temporal scopes, ordered: a map with 'global' scope is "more coupled"
+# than a 'windowed' one, which is more coupled than 'frame-wise'.
+TEMPORAL_SCOPE = {'frame-wise': 0, 'windowed': 1, 'global': 2}
+
+class TSDAlgorithm(MultiGPUMixin):
+
+    # Which frames does each map need? (its temporal scope)
+    #   'frame-wise' — only frame t          → any subset of frames, fully parallel
+    #   'windowed'   — frame t and t±1       → contiguous chunks; runs on main GPU
+    #                  (e.g. temporal TV)      for now (TODO: neighbor exchange)
+    #   'global'     — the full sequence     → collected on one GPU, batch variants
+    #                  (e.g. video prior)
+    # Subclasses override these, a temporal prior raises the Γ scope at init.
+    prior_map_temporal_scope            = 'frame-wise'
+    data_consistency_map_temporal_scope = 'frame-wise'
+    hidden_step_temporal_scope          = 'frame-wise'
+
+    # A 'windowed' (neighbor-coupled) Γ is processed in contiguous chunks with a
+    # ±R halo, so only chunk+halo frames stay resident (CLAUDE.tex, Table 3 — the
+    # neighbor case is handled "in chunks", not by caching all T like 'global').
+    # Both knobs are overridable via config.
+    temporal_radius     = 1   # halo width R for the 'windowed' scope (TV: t±1)
+    temporal_chunk_size = 4   # active frames processed per chunk
+
+    # Note: Diffusion methods need the full active subsequence every iteration
+    # so that all hidden states share the same τ_k (when run() partitions the
+    # sequence into chunks, "full" means the current chunk).  This is a
+    # synchronization constraint, not frame coupling.
+    requires_full_batch = False
+
     def __init__(
             self,
             A,
             y,
             *,
-            prior=None,
+            image_space_prior=None,
             variant_prior=None,
             invariant_prior=None,
             data_loss=None,
@@ -256,42 +85,114 @@ class TSDAlgorithm(ABC):
             # always works with a TSDOptimizer
             if (isinstance(optimizer, torch.optim.Optimizer)
                     and not isinstance(optimizer, TSDOptimizer)):
-                optimizer = AdamTSDOptimizer.from_optimizer(optimizer)
+                optimizer = AdamOptimizer.from_optimizer(optimizer)
             self._optimizer = optimizer
             self._opt_vars = {}
             self.is_torch = self.backend == "torch"
             self.no_grad_ctx = torch.no_grad()
 
-            self.prior = prior if prior is not None else ZeroPrior()
+            # R_X of the regularized objective.  May be a single term or a sum
+            # of terms (e.g. spatial TV + temporal TV), stored as a list
+            # either way; each term declares its own temporal_scope.
+            if image_space_prior is None:
+                image_space_prior = []
+            elif not isinstance(image_space_prior, (list, tuple)):
+                image_space_prior = [image_space_prior]
+            self.image_space_priors = list(image_space_prior)
             self.variant_prior = variant_prior
             self.invariant_prior = invariant_prior
             self._data_loss_fn = data_loss
             self.loss_history = []
 
-            self._x_cache = {}
+            self.sums_over_frames = len(self._optimizer.time_invariant_params) > 0
 
-            # Multi-GPU worker state (populated lazily on first update_batch)
-            self._workers    = None
-            self._shm_blocks = []
+            # An R_X term can widen Γ's temporal scope: temporal TV needs the
+            # neighbor frames, so Γ becomes the 'windowed' row of Table 1 even
+            # when the subclass itself is frame-decomposable.
+            for p in self.image_space_priors:
+                scope = getattr(p, 'temporal_scope', 'frame-wise')
+                if TEMPORAL_SCOPE[scope] > TEMPORAL_SCOPE[self.data_consistency_map_temporal_scope]:
+                    self.data_consistency_map_temporal_scope = scope
+            
+            self._x_cache = {} # Stays empty unless Γ's scope is widened beyond 'frame-wise'.
+            self.temporal_radius = getattr(self._config, 'temporal_radius', self.temporal_radius)
+            self.temporal_chunk_size = getattr(self._config, 'temporal_chunk_size', self.temporal_chunk_size)
+
+            # Scheduling state: the active subsequence the solver currently
+            # works on (all frames unless run() partitions into chunks, see
+            # _frame_chunks), the sweep queue for ordered/shuffled sampling,
+            # and a 1-based sweep counter (one epoch = one sweep).
+            self._active_frames = list(range(self.T))
+            self._sweep_queue = []
+            self.epoch = 0
 
     # ---------- subclass interface ----------
 
-    @abstractmethod
-    def generate_xt(self, t, requires_grad=False):
-        raise NotImplementedError
+    def current_state(self):
+        """Return the mutable solver state used by the hidden step."""
+        return self
+
+    def prior_map(self, t, state=None, requires_grad=False):
+        """Evaluate the prior map Ψ^(k)(s^(k)).
+
+        ONE method, called at the granularity its temporal scope declares:
+          'frame-wise'/'windowed' — called per frame with a single index t;
+                                    returns (x_t, aux_t).
+          'global'                — called once with the active set (a list of
+                                    frame indices); returns {t: (x_t, aux_t)}.
+                                    (Single-frame reads for evaluation arrive
+                                    as the one-element list [t].)
+        aux_t carries auxiliary data for data_consistency_map (Tweedie eps,
+        motion Jacobians, ...).
+
+        Default: frame-wise identity — the frame estimate IS the per-frame
+        parameter φ_t, i.e. plain unconstrained reconstruction with no
+        generative prior (the base downstream_grads routes grad_x_t straight
+        to φ_t, the matching identity Jacobian).  Subclasses override with
+        their generative map (motion warp, decoder, Tweedie denoiser, ...).
+        """
+        del state, requires_grad
+        return self._optimizer.time_variant_params[t][0], None
+
+    def data_consistency_map(self, t, x_t, aux_t=None, state=None):
+        """Apply the data-driven update Γ^(k).
+
+        ONE method, called at the granularity its temporal scope declares:
+          'frame-wise'/'windowed' — called per frame: (t, x_t, aux_t, state),
+                                    returns {"loss": ...}.
+          'global'                — called once with the active set:
+                                    (t_list, {t: x_t}, {t: aux_t}, state),
+                                    returns {t: result}.
+
+        Default (frame-wise): computes upstream_grads, routes through
+        downstream_grads, and accumulates gradients into the optimizer.  The
+        invariant parameter update (requiring reduce across all frames) is
+        applied by the framework after all per-frame calls complete.
+        """
+        del aux_t, state
+        pred_t, grad_x_t = self.upstream_grads(x_t, t)
+        self.downstream_grads(x_t, grad_x_t, t)
+        return {"loss": self.data_loss(pred_t, t)}
+
+    def hidden_step(self, state, frame_results):
+        """Advance the hidden state h_t^(k+1/2) → h_t^(k+1).
+
+        Data-independent no-op by default.  Override in diffusion-based
+        methods to apply DDIM/DDPM using the per-frame proxies and eps
+        stored in frame_results.
+        """
+        del frame_results
+        return state
 
     def set_eval_mode(self):
         pass
 
     # ---------- flat parameter interface (used by multi-GPU protocol) ----------
-    # Default implementations work for any algorithm whose learnable state is
-    # fully described by self._optimizer.time_invariant_params and
-    # self._optimizer.time_variant_params. Subclasses do not need to override.
 
     def get_time_invariant_params_flat(self) -> torch.Tensor:
         """All time-invariant parameters as a single flat GPU tensor."""
-        return torch.cat([p.data.flatten()
-                          for p in self._optimizer.time_invariant_params])
+        parts = [p.data.flatten() for p in self._optimizer.time_invariant_params]
+        return torch.cat(parts) if parts else torch.zeros(0)
 
     def set_time_invariant_params_flat(self, flat: torch.Tensor):
         """Load a flat tensor into time-invariant parameters (worker init)."""
@@ -302,12 +203,7 @@ class TSDAlgorithm(ABC):
             offset += n
 
     def get_time_invariant_grad_flat(self) -> torch.Tensor:
-        """Collect time-invariant gradients as a single flat GPU tensor.
-
-        Delegates to optimizer.get_time_invariant_grads() so each optimizer
-        type returns gradients from the correct location (explicit grad buffer
-        for SimpleGDOptimizer, p.grad for AdamTSDOptimizer).
-        """
+        """Collect time-invariant gradients as a single flat GPU tensor."""
         grads = []
         for g, p in zip(self._optimizer.get_time_invariant_grads(),
                         self._optimizer.time_invariant_params):
@@ -315,11 +211,7 @@ class TSDAlgorithm(ABC):
         return torch.cat(grads)
 
     def set_time_invariant_grad_flat(self, flat: torch.Tensor):
-        """Install all-reduced gradient into the optimizer before step().
-
-        Writes into both time_invariant_grads[i] (for SimpleGDOptimizer) and
-        p.grad (for AdamTSDOptimizer).
-        """
+        """Install all-reduced gradient into the optimizer before step()."""
         offset = 0
         for i, p in enumerate(self._optimizer.time_invariant_params):
             n = p.numel()
@@ -347,342 +239,196 @@ class TSDAlgorithm(ABC):
                     p.data.copy_(flat[offset:offset + n].view_as(p).to(p.device))
                     offset += n
 
-    # ---------- multi-GPU worker management ----------
+    # ---------- hidden-state interface (per-frame h_t) ----------
+    # Algorithms with hidden state (e.g. DDS's noisy diffusion states) override
+    # these so workers receive the initial h_t once at startup.  Thereafter each
+    # worker advances its own frames' h_t locally via hidden_step — no per-step
+    # sync (Model 1), mirroring how invariant params stay in sync via identical
+    # updates.  Stateless algorithms (MIRT, TDDIP) leave the defaults.
 
-    def _setup_workers(self):
-        """Spawn one persistent worker process per GPU.
+    def get_hidden_state_flat(self):
+        """All per-frame hidden state as a flat CPU tensor, or None if stateless."""
+        return None
 
-        Workers receive one-time init data via POSIX SHM, then exchange 
-        gradients each step via CUDA IPC through torch.multiprocessing queues.
-        """
-        ctx = _mp.get_context('spawn')
-
-        n_gpus    = len(self._A._devices)
-        T         = self._A.num_bins
-
-        # Flatten ALL time-invariant params into one vector (works for both a
-        # single volume tensor and a collection of NN weight tensors).
-        inv_flat  = self.get_time_invariant_params_flat()
-        inv_numel = inv_flat.numel()
-
-        # Variant params: motion_params (MIRT) or z (TDDIP), detected by name.
-        var_flat  = self.get_time_variant_params_flat()
-        var_numel = var_flat.numel() if var_flat is not None else 0
-
-        y_cpu = self._y if isinstance(self._y, torch.Tensor) else torch.as_tensor(self._y)
-        if y_cpu.is_cuda:
-            y_cpu = y_cpu.cpu()
-        y_np    = np.array(y_cpu, dtype=np.float32)
-        y_shape = tuple(y_np.shape)
-        y_numel = int(y_np.size)
-
-        # --- allocate one-time init SHM ---
-        def _alloc(numel):
-            shm = SharedMemory(create=True, size=max(int(numel * 4), 1))
-            self._shm_blocks.append(shm)
-            return shm
-
-        inv_shm = _alloc(inv_numel)
-        var_shm = _alloc(max(var_numel, 1))
-        y_shm   = _alloc(y_numel)
-
-        # Write initial state into SHM
-        inv_arr = np.ndarray((inv_numel,),         dtype=np.float32, buffer=inv_shm.buf)
-        var_arr = np.ndarray((max(var_numel, 1),), dtype=np.float32, buffer=var_shm.buf)
-        y_arr   = np.ndarray(y_shape,              dtype=np.float32, buffer=y_shm.buf)
-
-        inv_arr[:] = inv_flat.detach().cpu().numpy()
-        if var_flat is not None:
-            var_arr[:var_numel] = var_flat.numpy()
-        y_arr[:] = y_np
-
-        # Extract picklable config — save ALL fields so subclass __init__
-        # (e.g. TDDIPAlgorithm) receives its full config namespace.
-        import pickle as _pickle
-        config_dict = {}
-        cfg = self._config
-        for key, val in vars(cfg).items():
-            try:
-                _pickle.dumps(val)
-                config_dict[key] = val
-            except Exception:
-                pass
-        if hasattr(self._optimizer, 'lrinv'):
-            config_dict.setdefault('lr_inv', self._optimizer.lrinv)
-        if hasattr(self._optimizer, 'lrvar'):
-            config_dict.setdefault('lr_var', self._optimizer.lrvar)
-
-        # Round-robin frame assignment
-        frame_lists = [[] for _ in range(n_gpus)]
-        for t in range(T):
-            frame_lists[t % n_gpus].append(t)
-
-        algo_cls  = type(self)
-        A_kwargs  = self._A.get_init_args()
-        proj_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-
-        self._workers          = []
-        self._worker_task_qs   = []
-        self._worker_result_qs = []
-        self._worker_meta = {
-            'inv_numel':   inv_numel,
-            'var_numel':   var_numel,
-            'frame_lists': frame_lists,
-            'n_gpus':      n_gpus,
-            'T':           T,
-        }
-
-        inv_params_now = self._optimizer.time_invariant_params
-        self._inv_param_shapes = [tuple(p.data.shape) for p in inv_params_now]
-        self._inv_param_numels = [p.data.numel()       for p in inv_params_now]
-        self._inv_backup_pinned = torch.empty(inv_numel, dtype=torch.float32,
-                                              pin_memory=True)
-        self._inv_restore_stream = torch.cuda.Stream(device=self.device)
-
-        for w, dev_id in enumerate(self._A._devices):
-            # ctx.SimpleQueue() uses ForkingPickler (patched by torch.multiprocessing
-            # to support CUDA IPC) so CUDA tensors are transferred via IPC handles.
-            task_q   = ctx.SimpleQueue()
-            result_q = ctx.SimpleQueue()
-
-            init_dict = {
-                'project_root':    proj_root,
-                'device_id':       dev_id,
-                'my_frames':       frame_lists[w],
-                'A_init_args':     A_kwargs,
-                'y_shm_name':      y_shm.name,
-                'y_shape':         y_shape,
-                'inv_shm_name':    inv_shm.name,
-                'inv_numel':       inv_numel,
-                'var_shm_name':    var_shm.name,
-                'var_numel':       var_numel,
-                'algo_cls_module': algo_cls.__module__,
-                'algo_cls_name':   algo_cls.__name__,
-                'config_dict':     config_dict,
-            }
-
-            proc = ctx.Process(target=_mp_worker_fn,
-                               args=(init_dict, task_q, result_q),
-                               daemon=True)
-            proc.start()
-            self._workers.append(proc)
-            self._worker_task_qs.append(task_q)
-            self._worker_result_qs.append(result_q)
-
-    def _teardown_workers(self):
-        if self._workers is None:
-            return
-        for tq in self._worker_task_qs:
-            try: tq.put(None)
-            except Exception: pass
-        for proc in self._workers:
-            proc.join(timeout=10)
-            if proc.is_alive():
-                proc.terminate()
-        for shm in self._shm_blocks:
-            try: shm.close(); shm.unlink()
-            except Exception: pass
-        self._workers    = None
-        self._shm_blocks = []
-
-    def __del__(self):
-        try:
-            self._teardown_workers()
-        except Exception:
-            pass
+    def set_hidden_state_flat(self, flat):
+        """Load a flat CPU tensor into the per-frame hidden state (worker init)."""
+        pass
 
     # ---------- core per-frame methods ----------
 
     def update_frame(self, t):
-        x_t = self._generate_xt_for_frame(t, requires_grad=True)
-        pred_t, grad_x_t = self.backward_upstream_grad(x_t, t)
-        self.backward_downstream_grad(x_t, grad_x_t, t)
-        if isinstance(self.prior, TemporalPrior):
+        state = self.current_state()
+        x_t, aux_t = self._prior_map_for_frame(t, requires_grad=True, state=state)
+        frame_result = self.data_consistency_map(t, x_t, aux_t, state)
+        # Cache x_t whenever Γ reaches beyond its own frame ('windowed'/'global'),
+        # regardless of which slot the widening prior sits in.
+        if self.data_consistency_map_temporal_scope != 'frame-wise':
             self._x_cache[t] = x_t.detach() if isinstance(x_t, torch.Tensor) else x_t
-        return self.data_loss(pred_t, t)
+        return frame_result
 
-    def _generate_xt_for_frame(self, t, requires_grad=False):
-        x_t    = self.generate_xt(t, requires_grad=requires_grad)
+    def _move_to_frame_device(self, value, target):
+        if isinstance(value, torch.Tensor):
+            return value if str(value.device) == target else value.to(target)
+        if isinstance(value, tuple):
+            return tuple(self._move_to_frame_device(v, target) for v in value)
+        if isinstance(value, list):
+            return [self._move_to_frame_device(v, target) for v in value]
+        if isinstance(value, dict):
+            return {k: self._move_to_frame_device(v, target) for k, v in value.items()}
+        return value
+
+    def _prior_map_for_frame(self, t, requires_grad=False, state=None):
+        state = self.current_state() if state is None else state
+        if self.prior_map_temporal_scope == 'global':
+            # Single-frame reads (evaluate / get_x_dyn) go through the set
+            # convention: a global Ψ always receives a list of frames.
+            result = self.prior_map([t], state=state, requires_grad=requires_grad)[t]
+        else:
+            result = self.prior_map(t, state=state, requires_grad=requires_grad)
+        x_t, aux_t = result if (isinstance(result, tuple) and len(result) == 2) else (result, None)
         target = self._A.device_for(t)
-        if isinstance(x_t, torch.Tensor) and str(x_t.device) != target:
-            x_t = x_t.to(target)
-        return x_t
+        return (
+            self._move_to_frame_device(x_t, target),
+            self._move_to_frame_device(aux_t, target),
+        )
+
+    def _frame_result_loss(self, frame_result):
+        if isinstance(frame_result, dict):
+            frame_result = frame_result.get("loss", 0.0)
+        if isinstance(frame_result, torch.Tensor):
+            return float(frame_result.detach().cpu().item())
+        if isinstance(frame_result, np.ndarray):
+            return float(frame_result.item())
+        if frame_result is None:
+            return 0.0
+        return float(frame_result)
 
     # ---------- batch helpers ----------
 
+    def _apply_invariant_prior(self):
+        """Add R_theta gradient into the optimizer before step()."""
+        if self.invariant_prior is not None:
+            p_inv = self._optimizer.time_invariant_params
+            if p_inv:
+                g_theta = self.invariant_prior.grad_theta(p_inv[0], self)
+                self._optimizer.accumulate_grad(0, grads_invariant=[g_theta],
+                                                grads_variant=[])
+
     def _single_gpu_batch(self, t_list):
-        losses = {t: self.update_frame(t) for t in t_list}
-        return sum(losses.values()) / max(1, len(t_list))
+        state = self.current_state()
 
-    def _multi_gpu_batch(self, t_list):
-        """Two-phase multi-GPU gradient exchange."""
-        meta        = self._worker_meta
-        frame_lists = meta['frame_lists']
+        if 'global' in (self.prior_map_temporal_scope,
+                        self.data_consistency_map_temporal_scope):
+            # Globally-coupled path: gather all proxies first, then apply data
+            # consistency.  Each map is called at the granularity its scope
+            # declares — per frame, or once with the whole active set.
+            if self.prior_map_temporal_scope != 'global':
+                proxies = {t: self._prior_map_for_frame(t, requires_grad=True, state=state)
+                           for t in t_list}
+            else:
+                proxies = self.prior_map(t_list, state=state, requires_grad=True)
 
-        # Determine which workers have assigned frames in t_list
-        active_workers = set()
-        for w, frames in enumerate(frame_lists):
-            if any(t in t_list for t in frames):
-                active_workers.add(w)
+            if self.data_consistency_map_temporal_scope != 'frame-wise':
+                for t, (x_t, _) in proxies.items():
+                    self._x_cache[t] = x_t.detach() if isinstance(x_t, torch.Tensor) else x_t
 
-        # ---- Phase 1: signal workers to compute ----
-        # Offload main's invariant params to CPU while workers run.
-        # Worker 0 shares GPU 0 with main; without this, GPU 0 carries two full
-        # copies of the invariant params (main's + worker 0's) simultaneously.
-        # For TDDIP at 512³ this causes ASTRA's cudaMallocArray to OOM because
-        # the two NN copies leave insufficient contiguous memory.
+            if self.data_consistency_map_temporal_scope != 'global':
+                frame_results = {t: self.data_consistency_map(t, x_t, aux_t, state)
+                                 for t, (x_t, aux_t) in proxies.items()}
+            else:
+                xs   = {t: x for t, (x, _) in proxies.items()}
+                auxs = {t: a for t, (_, a) in proxies.items()}
+                frame_results = self.data_consistency_map(t_list, xs, auxs, state)
 
-        inv_params  = self._optimizer.time_invariant_params
-        inv_numels  = self._inv_param_numels   # saved at _setup_workers time
-        inv_shapes  = self._inv_param_shapes
+        elif 'windowed' in (self.prior_map_temporal_scope,
+                            self.data_consistency_map_temporal_scope):
+            # Neighbor-coupled Γ (e.g. temporal TV): chunked path with a ±R halo
+            # so only chunk+halo frames stay resident instead of all T.
+            frame_results = self._windowed_batch(t_list, state)
 
-        # Async D2H: GPU → pre-pinned CPU buffer (non-blocking on current stream)
-        offset = 0
-        for p, n in zip(inv_params, inv_numels):
-            self._inv_backup_pinned[offset:offset + n].copy_(p.data.view(-1),
-                                                             non_blocking=True)
-            offset += n
-        for p in inv_params:
-            p.data = torch.empty(0, device='cpu')
-
-        for w in active_workers:
-            self._worker_task_qs[w].put('compute')
-
-        # Collect results — each is (device_id, g_inv_gpu, variant_grads, frame_losses)
-        worker_results = []
-        for w in sorted(active_workers):
-            worker_results.append(self._worker_result_qs[w].get())
-
-        # TODO: D2H is long done but could this assumption cause bad consequences in some cases?
-        # Launch async H2D restore on dedicated stream so it overlaps with reduce.
-        with torch.cuda.stream(self._inv_restore_stream):
-            inv_restored_flat = self._inv_backup_pinned.to(self.device,
-                                                           non_blocking=True)
-
-        # ---- GPU reduce: concurrent P2P copies via separate CUDA streams ----
-        # Each worker's gradient is copied to self.device in its own stream so
-        # all N PCIe/NVLink transfers happen in parallel.  
-        # 
-        # Memory guard: if concurrent peak (N × inv_numel × 4 bytes) would
-        # exceed 512 MiB on self.device, fall back to sequential to avoid OOM.
-        # This protects MIRT with large volumes while letting TDDIP
-        # (small NN grads) use the concurrent path.
-        all_losses = {}
-        all_vgrads = {}
-
-        grads_to_reduce = []
-        for (_, g_inv_gpu, variant_grads, frame_losses) in worker_results:
-            all_losses.update(frame_losses)
-            all_vgrads.update(variant_grads)
-            if g_inv_gpu is not None:
-                grads_to_reduce.append(g_inv_gpu)
-        del worker_results
-
-        n_grads   = len(grads_to_reduce)
-        peak_mb   = (n_grads * meta['inv_numel'] * 4) / (1024 ** 2)
-        concurrent = peak_mb <= 512.0
-
-        if concurrent and n_grads > 1:
-            # Launch all P2P copies simultaneously on dedicated streams, then
-            # synchronise and accumulate on the default stream.
-            streams = [torch.cuda.Stream(device=self.device) for _ in range(n_grads)]
-            copies  = []
-            for stream, g_ipc in zip(streams, grads_to_reduce):
-                with torch.cuda.stream(stream):
-                    copies.append(g_ipc.to(self.device, copy=True))
-            for s in streams:
-                torch.cuda.current_stream(self.device).wait_stream(s)
-            total_grad = copies[0]
-            for c in copies[1:]:
-                total_grad.add_(c)
-                del c
         else:
-            # Sequential fallback: keeps peak at 2 × inv_numel on self.device.
-            total_grad = None
-            for g_ipc in grads_to_reduce:
-                g = g_ipc.to(self.device, copy=True)
-                if total_grad is None:
-                    total_grad = g
-                else:
-                    total_grad.add_(g)
-                    del g
+            # Fully frame-decomposable: no neighbor coupling, no cache.
+            frame_results = {t: self.update_frame(t) for t in t_list}
 
-        # Wait for async H2D restore (started above), then assign params back.
-        torch.cuda.current_stream(self.device).wait_stream(self._inv_restore_stream)
-        offset = 0
-        for p, shape, n in zip(inv_params, inv_shapes, inv_numels):
-            p.data = inv_restored_flat[offset:offset + n].view(shape)
-            offset += n
-        del inv_restored_flat
-
-        # Install all-reduced invariant gradient for main's optimizer.step().
-        if total_grad is not None:
-            self.set_time_invariant_grad_flat(total_grad)
-        if self._optimizer.time_variant_grads:
-            for t, g_cpu in all_vgrads.items():
-                if g_cpu is not None:
-                    self._optimizer.time_variant_grads[t] = [g_cpu.to(self.device)]
-
-        # ---- Phase 2: send total_grad to workers via CUDA IPC ----
-        for w in active_workers:
-            self._worker_task_qs[w].put(('apply', total_grad))
-        for w in active_workers:
-            self._worker_result_qs[w].get()
-
-        # Release IPC handles only after Phase 2 completes — workers must finish
-        # their P2P copies before we release CUDA IPC reference counts on
-        # grad_x_send_buf, or CUDA may issue synchronization on source devices
-        # that interferes with ASTRA cudaMalloc on the next step.
-        del grads_to_reduce
-
-        avg_loss = float(np.mean([all_losses[t] for t in t_list]))
-        return avg_loss
-
-    def _optimizer_step(self):
+        self._last_frame_results = frame_results
+        self._apply_invariant_prior()
         self._opt_vars = self._optimizer.step()
+
+        losses = [self._frame_result_loss(r) for r in frame_results.values()]
+        return sum(losses) / max(1, len(losses))
+
+    def _windowed_batch(self, t_list, state):
+        """Chunked Jacobi for the 'windowed' (neighbor) scope.
+
+        The active set is split into contiguous chunks of ``temporal_chunk_size``;
+        each chunk generates its frames plus a ±``temporal_radius`` halo so every
+        chunk frame sees both neighbours in ``_x_cache`` when Γ is applied.  The
+        cache is dropped between chunks, bounding residency to (chunk + halo)
+        volumes rather than all T.  x_t is regenerated from the (pre-step) state
+        each chunk, so all frames couple to the same start-of-sweep neighbours
+        (Jacobi); the single optimiser step() runs in _single_gpu_batch after
+        every chunk's gradients have been accumulated.
+        """
+        R = self.temporal_radius
+        C = max(1, self.temporal_chunk_size)
+        order = sorted(t_list)
+        frame_results = {}
+        for i in range(0, len(order), C):
+            chunk = order[i:i + C]
+            lo, hi = chunk[0], chunk[-1]
+            halo = [t for t in range(lo - R, hi + R + 1) if 0 <= t < self.T]
+            proxies = {t: self._prior_map_for_frame(t, requires_grad=True, state=state)
+                       for t in halo}
+            for t, (x_t, _) in proxies.items():
+                self._x_cache[t] = x_t.detach() if isinstance(x_t, torch.Tensor) else x_t
+            for t in chunk:
+                x_t, aux_t = proxies[t]
+                frame_results[t] = self.data_consistency_map(t, x_t, aux_t, state)
+            proxies.clear()
+            self._x_cache.clear()
+        return frame_results
 
     # ---------- multi-GPU dispatch ----------
 
     def update_batch(self, t_indices):
+        """Run one gradient-accumulation batch.
+
+        Frames go to the multi-GPU workers only when all three maps are
+        'frame-wise' (first row of Table 3, CLAUDE.tex).  'windowed' or
+        'global' anywhere collects the work on the main GPU instead, leaving
+        the other GPUs idle for those steps — exchanging neighbor frames
+        between GPUs (Table 3, rows 3–4) is a future protocol extension.
         """
-        Run one gradient-accumulation batch.
+        t_list = [int(t) for t in (t_indices.tolist() if isinstance(t_indices, torch.Tensor) else t_indices)]
 
-        Two-phase multi-GPU protocol
-        ----------------------------
-        Phase 1 ('compute'):  workers run update_frame for their frames,
-                              put GPU grad_x tensor in result_q via CUDA IPC.
-        Main receives, reduces on GPU using concurrent streams (no SHM reads).
-        Phase 2 ('apply', total_grad): main sends GPU tensor via task_q CUDA IPC;
-                              workers do P2P copy and call optimizer.step().
-        """
-        if isinstance(t_indices, torch.Tensor):
-            t_list = t_indices.tolist()
-        else:
-            t_list = list(np.asarray(t_indices).tolist())
-        t_list = [int(t) for t in t_list]
+        scopes = (self.prior_map_temporal_scope,
+                  self.data_consistency_map_temporal_scope,
+                  self.hidden_step_temporal_scope)
+        # Multi-GPU covers frame-wise Γ (disjoint) and windowed Γ (contiguous
+        # blocks + boundary halo exchange).  Global anywhere still collects on
+        # the main GPU (single-GPU path) until step 3.
+        if (len(self._A._devices) > 1
+                and 'global' not in scopes
+                and self.prior_map_temporal_scope == 'frame-wise'
+                and self.hidden_step_temporal_scope == 'frame-wise'):
+            if self._workers is None:
+                self._setup_workers()
+            return self._multi_gpu_batch(t_list)
 
-        if len(self._A._devices) == 1:
-            return self._single_gpu_batch(t_list)
-
-        if self._workers is None:
-            self._setup_workers()
-        return self._multi_gpu_batch(t_list)
+        return self._single_gpu_batch(t_list)
 
     # ---------- downstream gradient ----------
 
-    def backward_downstream_grad(self, x_t, grad_x_t, t):
+    def downstream_grads(self, x_t, grad_x_t, t):
         grads_variant = [grad_x_t]
         if self.variant_prior is not None and isinstance(self._optimizer, TSDOptimizer):
             p_t = self._optimizer.time_variant_params[t]
             if p_t:
-                g_phi = self.variant_prior.grad_phi_k(p_t[0], t, self)
+                g_phi = self.variant_prior.grad_phi_t(p_t[0], t, self)
                 grads_variant = [grad_x_t + g_phi]
         self._optimizer.accumulate_grad(t, grads_invariant=[], grads_variant=grads_variant)
-        fb = getattr(self._optimizer, 'frame_buf', None)
-        if fb is not None:
-            fb[t].copy_(x_t)
 
-    def backward_upstream_grad(self, x_t, t):
+    def upstream_grads(self, x_t, t):
         A_t = self._A[t]
         dev = self._A.device_for(t) if self.is_torch else None
         y_t = self._y[t].to(dev, non_blocking=True) if self.is_torch else self._y[t]
@@ -693,11 +439,10 @@ class TSDAlgorithm(ABC):
             grad_data = A_t.T(residual)
             grad_data *= (2.0 / self.B)
 
-            grad_prior = self.prior.grad_x_t(x_t=x_t, t=t, algo=self)
-            # In-place add to avoid allocating a new volume-shaped tensor.
-            # grad_prior is 0.0 (scalar) when the prior short-circuits; no-op then.
-            if isinstance(grad_prior, torch.Tensor) or grad_prior != 0.0:
-                grad_data.add_(grad_prior)
+            for prior in self.image_space_priors:
+                g_prior = prior.grad_x_t(x_t=x_t, t=t, algo=self)
+                if isinstance(g_prior, torch.Tensor) or g_prior != 0.0:
+                    grad_data.add_(g_prior)
             grad_x_t = grad_data
         return pred_t, grad_x_t
 
@@ -720,7 +465,10 @@ class TSDAlgorithm(ABC):
         return float(np.mean(diff * diff, dtype=np.float64))
 
     def total_loss(self, pred_t, x_t, t):
-        return self.data_loss(pred_t, t) + float(self.prior.loss_x_t(x_t=x_t, t=t, algo=self))
+        loss = self.data_loss(pred_t, t)
+        for prior in self.image_space_priors:
+            loss += float(prior.loss_x_t(x_t=x_t, t=t, algo=self))
+        return loss
 
     # ---------- drivers ----------
 
@@ -730,31 +478,93 @@ class TSDAlgorithm(ABC):
     def get_x_dyn(self):
         return dynamic_data(
             geometry=self._A.time_stacked_volume_geometry,
-            frame_fn=lambda t: self.generate_xt(t, requires_grad=False),
+            frame_fn=lambda t: self._prior_map_for_frame(t, requires_grad=False)[0],
         )
 
+    def _frame_chunks(self):
+        """Contiguous partitions of the sequence, each solved independently.
+
+        config.max_active_frames bounds how many frames are in play at once —
+        e.g. the clip length of a video diffusion prior when T exceeds what
+        the model (or VRAM) can take jointly.  Only legal without a trainable
+        shared θ: independent chunks would diverge it (frozen θ is exactly the
+        fine case, Table 2).  Temporal coupling across chunks comes from
+        shared stochasticity (deterministic per-step noise seeds), not from
+        communication; a windowed Γ term does not couple across boundaries.
+        """
+        n = getattr(self._config, 'max_active_frames', None)
+        if n is None or int(n) >= self.T:
+            return [list(range(self.T))]
+        if self.sums_over_frames:
+            raise RuntimeError(
+                "max_active_frames needs all shared parameters frozen: "
+                "independent chunks would diverge a trainable θ. Use it with "
+                "frozen-θ methods only (e.g. diffusion priors)."
+            )
+        n = int(n)
+        return [list(range(s, min(s + n, self.T))) for s in range(0, self.T, n)]
+
+    def _begin_chunk(self, frames):
+        """Reset per-trajectory state before solving a chunk (no-op by default).
+
+        Diffusion methods rewind their reverse trajectory here so every chunk
+        replays the same schedule with the same deterministic noise.
+        """
+        del frames
+
     def run(self, num_steps):
-        for step_num in range(num_steps):
-            self.step(step_num)
+        for frames in self._frame_chunks():
+            self._active_frames = frames
+            self._sweep_queue = []
+            self._begin_chunk(frames)
+            for step_num in range(num_steps):
+                self.step(step_num)
         return self.get_x_dyn(), self.get_opt_vars()
 
+    def _as_index_array(self, frames):
+        return (torch.tensor(frames, dtype=torch.long, device=self.device)
+                if self.is_torch else np.asarray(frames, dtype=np.int64))
+
     def _select_indices(self):
-        is_bc = getattr(self._config, "is_batch_consistent_stepping", False)
+        # Active set B^(k) within the active subsequence.  The temporal scopes
+        # (Table 1, CLAUDE.tex) constrain it; within that, config.frame_sampling
+        # picks the regime:
+        #   'random'   — B frames iid with replacement per iteration (SGD,
+        #                TD-DIP style; the frame-wise default)
+        #   'shuffled' — per-sweep permutation drained in chunks of B
+        #                (SGD without replacement)
+        #   'ordered'  — sequential contiguous chunks of B per sweep
+        # 'global' anywhere (or diffusion's τ_k sync) forces the full ordered
+        # subsequence; 'windowed' forces 'ordered' (fresh neighbor cache).
+        frames = self._active_frames
+        scopes = (self.prior_map_temporal_scope,
+                  self.data_consistency_map_temporal_scope,
+                  self.hidden_step_temporal_scope)
+        if 'global' in scopes or self.requires_full_batch:
+            return self._as_index_array(frames)
 
-        if is_bc:
-            anchor = (
-                torch.randint(0, self.T, (1,), device=self.device).item()
-                if self.is_torch
-                else int(np.random.randint(0, self.T))
-            )
-            start = min(anchor, self.T - self.B)
-            end   = min(start + self.B, self.T)
-            return (torch.arange(start, end, device=self.device) if self.is_torch
-                    else np.arange(start, end, dtype=np.int64))
+        mode = ('ordered' if 'windowed' in scopes
+                else getattr(self._config, 'frame_sampling', 'random'))
 
-        if self.is_torch:
-            return torch.randint(0, self.T, (self.B,), device=self.device)
-        return np.random.randint(0, self.T, size=(self.B,), dtype=np.int64)
+        if mode == 'random':
+            if self.is_torch:
+                idx = torch.randint(0, len(frames), (self.B,), device=self.device)
+                return self._as_index_array(frames)[idx]
+            idx = np.random.randint(0, len(frames), size=(self.B,))
+            return np.asarray(frames, dtype=np.int64)[idx]
+
+        # sweep modes: drain the queue; refill = a new epoch
+        if not self._sweep_queue:
+            order = list(frames)
+            if mode == 'shuffled':
+                perm = (torch.randperm(len(order)).tolist() if self.is_torch
+                        else np.random.permutation(len(order)).tolist())
+                order = [order[i] for i in perm]
+            self._sweep_queue = order
+            self.epoch += 1
+        chunk = self._sweep_queue[:self.B]
+        self._sweep_queue = self._sweep_queue[self.B:]
+        return self._as_index_array(chunk)
 
     def step(self, step_num):
         t_idx = self._select_indices()
@@ -762,23 +572,9 @@ class TSDAlgorithm(ABC):
         self._optimizer.zero_grad()
         avg_loss = float(self.update_batch(t_idx))
 
-        # Invariant prior gradient (applied after workers have computed theirs)
-        if self.invariant_prior is not None and isinstance(self._optimizer, TSDOptimizer):
-            p_inv = self._optimizer.time_invariant_params
-            if p_inv:
-                g_theta = self.invariant_prior.grad_theta(p_inv[0], self)
-                self._optimizer.accumulate_grad(0, grads_invariant=[g_theta],
-                                                grads_variant=[])
-                # Ensure p.grad is in sync for AdamTSDOptimizer after prior add.
-                if self._optimizer.time_invariant_grads[0] is not None:
-                    existing = self.get_time_invariant_grad_flat()
-                    self.set_time_invariant_grad_flat(existing)
-
-        # Main process applies optimizer step.
-        # For multi-GPU: time_invariant_grads[0] = total_grad (set in update_batch),
-        #                time_variant_grads[t]   = worker grads (set in update_batch).
-        # Workers already applied the same step in Phase 2, keeping x in sync.
-        self._optimizer_step()
+        # hidden_step: advance h_t (DDIM for diffusion; no-op for others).
+        # update_batch has already called optimizer.step() for the parameter update.
+        self.hidden_step(self.current_state(), self._last_frame_results)
 
         self.loss_history.append(avg_loss)
         self.log_status(step_num, avg_loss)
@@ -787,24 +583,28 @@ class TSDAlgorithm(ABC):
     def evaluate(self, x_gt=None, metric_fn=None):
         self.set_eval_mode()
 
+        # With ground truth in hand, metrics come out by default 
+        # Pass metric_fn only to override.
+        if metric_fn is None:
+            from tsd_algorithms.metrics import dynamic_metrics as metric_fn
+
         with self.no_grad_ctx:
             if is_dynamic_data(x_gt):
                 def frame_fn(t):
-                    xt = self.generate_xt(t, requires_grad=False)
+                    xt, _ = self._prior_map_for_frame(t, requires_grad=False)
                     return xt.detach().cpu().numpy() if self.is_torch else xt
                 recon = dynamic_data(geometry=x_gt.geometry, frame_fn=frame_fn)
-                if metric_fn is None:
-                    return recon, None
                 return recon, metric_fn(recon, x_gt, T=self.T, algo=self)
 
-            frames = [self.generate_xt(t, requires_grad=False) for t in range(self.T)]
+            frames = [
+                self._prior_map_for_frame(t, requires_grad=False)[0]
+                for t in range(self.T)
+            ]
             recon  = (torch.stack(frames, dim=0) if self.is_torch
                       else np.stack(frames, axis=0))
 
             if x_gt is None:
                 print("Ground truth not provided. Skipping metric computation.")
-                return recon, None
-            if metric_fn is None:
                 return recon, None
             return recon, metric_fn(recon, x_gt, T=self.T, algo=self)
 

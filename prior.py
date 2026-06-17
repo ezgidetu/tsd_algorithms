@@ -1,304 +1,323 @@
-from abc import ABC, abstractmethod
+"""Explicit regularizers for the TSD objective.
+
+The regularized objective is
+
+    L_reg := (1/2) ||A X - Y||^2 + R_X(X) + R_Phi(Phi) + R_theta(theta),
+
+where
+  R_X(X)       acts in image space; may be frame-decomposable
+               R_X(X) = sum_t R_x(x_t) or coupled across the sequence
+               (e.g. temporal total-variation).
+  R_Phi(Phi)   acts on the time-variant parameters Phi = {phi_t}.
+  R_theta(theta) acts on the time-invariant parameters theta.
+
+Gradients from R_X augment the upstream image-space gradient before
+downstream routing.  Gradients from R_Phi and R_theta are added directly
+to the corresponding parameter update inside data_consistency_map.
+"""
+
 import numpy as np
 import torch
+
 
 def _is_tensor(x):
     return isinstance(x, torch.Tensor)
 
-def _forward_grads(x):
-    """Compute forward differences in z,y,x for a 3D volume. x shape: (..., D, H, W)"""
-    dx = x[..., :, :, 1:] - x[..., :, :, :-1]
-    dy = x[..., :, 1:, :] - x[..., :, :-1, :]
-    dz = x[..., 1:, :, :] - x[..., :-1, :, :]
-    return dx, dy, dz
+
+def _zeros_like(x):
+    return torch.zeros_like(x) if _is_tensor(x) else np.zeros_like(x)
+
+
+def _to_float(x):
+    if _is_tensor(x):
+        return float(x.detach().cpu().item())
+    return float(x)
+
+
+def _match_type(x, like):
+    if _is_tensor(x) and _is_tensor(like):
+        return x.to(device=like.device, dtype=like.dtype, non_blocking=True)
+    return x
+
+
+def _smooth_norm(diff, eps):
+    """h(diff) = sum sqrt(diff^2 + eps^2)."""
+    if _is_tensor(diff):
+        return torch.sqrt(diff * diff + eps * eps).sum()
+    return np.sqrt(diff * diff + eps * eps).sum()
+
+
+def _smooth_norm_grad(diff, eps):
+    """Gradient of h(diff) = sum sqrt(diff^2 + eps^2)."""
+    if _is_tensor(diff):
+        return diff / torch.sqrt(diff * diff + eps * eps)
+    return diff / np.sqrt(diff * diff + eps * eps)
+
+
+def _forward_diff(x, dim):
+    lo = [slice(None)] * x.ndim
+    hi = [slice(None)] * x.ndim
+    lo[dim] = slice(0, -1)
+    hi[dim] = slice(1, None)
+    return x[tuple(hi)] - x[tuple(lo)]
+
+
+def _add_forward_diff_adjoint_(grad, edge_grad, dim):
+    """Add D^T edge_grad for D x = x[i+1] - x[i]."""
+    lo = [slice(None)] * grad.ndim
+    hi = [slice(None)] * grad.ndim
+    lo[dim] = slice(0, -1)
+    hi[dim] = slice(1, None)
+    grad[tuple(lo)] -= edge_grad
+    grad[tuple(hi)] += edge_grad
+
+
+def _spatial_dim(x, axis_name):
+    """Map x/y/z notation to the last spatial dimensions of x."""
+    if axis_name == "x":
+        return x.ndim - 1
+    if axis_name == "y" and x.ndim >= 2:
+        return x.ndim - 2
+    if axis_name == "z" and x.ndim >= 3:
+        return x.ndim - 3
+    return None
+
+
+def _variant_param(algo, t, like=None):
+    if t < 0 or t >= getattr(algo, "T", 0):
+        return None
+
+    optimizer = getattr(algo, "_optimizer", None)
+    if optimizer is None or t >= len(optimizer.time_variant_params):
+        return None
+
+    params_t = optimizer.time_variant_params[t]
+    if not params_t:
+        return None
+
+    phi_t = params_t[0]
+    return _match_type(phi_t, like) if like is not None else phi_t
+
 
 # ---------------------------------------------------------------------------
-# Image-space priors  (R_x and R_seq in the objective)
+# Base interfaces
 # ---------------------------------------------------------------------------
 
-class TSDPrior(ABC):
-    """Base class for all regularizers in the TSD framework."""
+
+class TSDPrior:
+    """Marker root for all explicit regularizers."""
+    pass
+
+
+class ImageSpacePrior(TSDPrior):
+    """R_X: acts on frame estimates x_t. Default returns zero."""
+
+    # Temporal scope of grad_x_t (Table 1, CLAUDE.tex).  The algorithm widens
+    # Γ's scope to this at init, so e.g. a temporal TV automatically makes
+    # the data-consistency map 'windowed'.
+    temporal_scope = 'frame-wise'
 
     def grad_x_t(self, x_t, t, algo):
-        """Return ∇_{x_k} R, same type/shape as x_t. Default: no contribution."""
+        del x_t, t, algo
         return 0.0
 
     def loss_x_t(self, x_t, t, algo):
-        """Optional scalar prior value for logging."""
+        del x_t, t, algo
         return 0.0
 
 
-class ZeroPrior(TSDPrior):
-    def grad_x_t(self, x_t, t, algo):
-        return 0.0 * x_t
-
-    def loss_x_t(self, x_t, t, algo):
-        return 0.0
+class SpatialPrior(ImageSpacePrior):
+    """R_x: frame-decomposable, acts independently on each x_t."""
+    pass
 
 
-class SpatialPrior(TSDPrior):
-    """R_x: acts independently on each frame (no cross-frame coupling)."""
+class TemporalPrior(ImageSpacePrior):
+    """R_seq: couples neighboring frames x_t."""
+    temporal_scope = 'windowed'
 
-    @abstractmethod
-    def grad_x_t(self, x_t, t, algo):
-        raise NotImplementedError
-
-
-class TemporalPrior(TSDPrior):
-    """R_seq: couples neighboring frames; accesses algo._x_cache for x_{k±1}."""
-
-    @abstractmethod
-    def grad_x_t(self, x_t, t, algo):
-        raise NotImplementedError
-
-
-# ---------------------------------------------------------------------------
-# Parameter-space priors  (R_phi and R_theta in the objective)
-# ---------------------------------------------------------------------------
 
 class VariantParamPrior(TSDPrior):
-    """R_phi: regularizer on time-variant parameters φ_k.
+    """R_Phi: acts on time-variant parameters phi_t."""
 
-    Its gradient is added directly to ∇_{φ_k} L in the downstream step,
-    without passing through the Jacobian of G.
-    """
+    def grad_phi_t(self, phi_t, t, algo):
+        del phi_t, t, algo
+        return 0.0
 
-    @abstractmethod
-    def grad_phi_k(self, phi_k, k, algo):
-        """Return ∇_{φ_k} R_phi(φ_k), same type/shape as phi_k."""
-        raise NotImplementedError
+    def loss_phi_t(self, phi_t, t, algo):
+        del phi_t, t, algo
+        return 0.0
 
 
 class InvariantParamPrior(TSDPrior):
-    """R_theta: regularizer on time-invariant parameters θ.
+    """R_theta: acts on time-invariant parameters theta."""
 
-    Its gradient is added directly to ∇_θ L in the downstream step,
-    without passing through the Jacobian of G.
-    """
-
-    @abstractmethod
     def grad_theta(self, theta, algo):
-        """Return ∇_θ R_theta(θ), same type/shape as θ."""
-        raise NotImplementedError
+        del theta, algo
+        return 0.0
+
+    def loss_theta(self, theta, algo):
+        del theta, algo
+        return 0.0
 
 
-#### DIFFERENTIABLE TOTAL-VARIATION ####
+ZeroPrior = ImageSpacePrior  # no-op R_X term
+
+
+# ---------------------------------------------------------------------------
+# R_x and R_seq
+# ---------------------------------------------------------------------------
+
 
 class SmoothSpatialTV(SpatialPrior):
-    def __init__(self, lam=1.0, eps=1e-3, axes='xyz'):
-        """
-        lam: regularization weight λ_s
-        eps: smoothing parameter ε for sqrt(g^2 + eps^2)
-        axes: string specifying which axes to include in TV
-              'xyz' (default): all three directions
-              'xy': only x and y directions
-              'z': only z direction
-              Any combination of 'x', 'y', 'z'
-        """
-        self.lam = lam
-        self.eps = eps
-        self.axes = axes.lower()
-        self.use_x = 'x' in self.axes
-        self.use_y = 'y' in self.axes
-        self.use_z = 'z' in self.axes
+    """R_x(x_t) = lam * sum_axis h(D_axis x_t)."""
 
-    def _div(self, px, py, pz, shape):
-        """
-        Compute discrete divergence of (px, py, pz) with backward differences.
-        Assumes px,py,pz are defined on edges, output shape=shape.
-        """
-        if _is_tensor(px):
-            device = px.device
-            dtype = px.dtype
-            zero = lambda s: torch.zeros(s, device=device, dtype=dtype)
-        else:
-            zero = lambda s: np.zeros(s, dtype=px.dtype)
+    def __init__(self, lam=1.0, eps=1e-3, axes="xyz"):
+        self.lam = float(lam)
+        self.eps = float(eps)
+        self.axes = "".join(dict.fromkeys(axes.lower()))
 
-        # Divergence in x
-        divx = zero(shape)
-        divx[..., :, :, 0] = px[..., :, :, 0]
-        divx[..., :, :, 1:-1] = px[..., :, :, 1:-1] - px[..., :, :, 0:-2]
-        divx[..., :, :, -1] = -px[..., :, :, -1]
-
-        # Divergence in y
-        divy = zero(shape)
-        divy[..., :, 0, :] = py[..., :, 0, :]
-        divy[..., :, 1:-1, :] = py[..., :, 1:-1, :] - py[..., :, 0:-2, :]
-        divy[..., :, -1, :] = -py[..., :, -1, :]
-
-        # Divergence in z
-        divz = zero(shape)
-        divz[..., 0, :, :] = pz[..., 0, :, :]
-        divz[..., 1:-1, :, :] = pz[..., 1:-1, :, :] - pz[..., 0:-2, :, :]
-        divz[..., -1, :, :] = -pz[..., -1, :, :]
-
-        return divx + divy + divz
+    def _dims(self, x_t):
+        dims = []
+        for name in self.axes:
+            dim = _spatial_dim(x_t, name)
+            if dim is not None and dim not in dims:
+                dims.append(dim)
+        return dims
 
     def grad_x_t(self, x_t, t, algo):
-        """
-        x_t: torch.Tensor or np.ndarray with shape (..., D, H, W)
-        returns: ∂(λ_s R_s)/∂x_t, same shape as x_t
-
-        Note: When axes are selected independently (not all xyz), computes
-        anisotropic TV by treating each direction independently.
-        """
+        del t, algo
         if self.lam == 0.0:
             return 0.0
-        dx, dy, dz = _forward_grads(x_t)
 
-        if _is_tensor(x_t):
-            eps2 = self.eps * self.eps
-            px_full = torch.zeros_like(x_t)
-            py_full = torch.zeros_like(x_t)
-            pz_full = torch.zeros_like(x_t)
-
-            # When all axes are selected, use coupled norm
-            if self.use_x and self.use_y and self.use_z:
-                # Coupled isotropic TV - need compatible shapes
-                # Use minimum dimensions for norm calculation
-                min_shape = [min(dx.shape[i], dy.shape[i], dz.shape[i]) for i in range(len(dx.shape))]
-                dx_crop = dx[..., :min_shape[-3], :min_shape[-2], :min_shape[-1]]
-                dy_crop = dy[..., :min_shape[-3], :min_shape[-2], :min_shape[-1]]
-                dz_crop = dz[..., :min_shape[-3], :min_shape[-2], :min_shape[-1]]
-                norm = torch.sqrt(dx_crop**2 + dy_crop**2 + dz_crop**2 + eps2)
-                px_full[..., :min_shape[-3], :min_shape[-2], :min_shape[-1]] = dx_crop / norm
-                py_full[..., :min_shape[-3], :min_shape[-2], :min_shape[-1]] = dy_crop / norm
-                pz_full[..., :min_shape[-3], :min_shape[-2], :min_shape[-1]] = dz_crop / norm
-            else:
-                # Anisotropic TV - treat each axis independently
-                if self.use_x:
-                    norm_x = torch.sqrt(dx**2 + eps2)
-                    px_full[..., :, :, :-1] = dx / norm_x
-                if self.use_y:
-                    norm_y = torch.sqrt(dy**2 + eps2)
-                    py_full[..., :, :-1, :] = dy / norm_y
-                if self.use_z:
-                    norm_z = torch.sqrt(dz**2 + eps2)
-                    pz_full[..., :-1, :, :] = dz / norm_z
-
-        else:
-            eps2 = self.eps * self.eps
-            px_full = np.zeros_like(x_t)
-            py_full = np.zeros_like(x_t)
-            pz_full = np.zeros_like(x_t)
-
-            # When all axes are selected, use coupled norm
-            if self.use_x and self.use_y and self.use_z:
-                # Coupled isotropic TV - need compatible shapes
-                min_shape = [min(dx.shape[i], dy.shape[i], dz.shape[i]) for i in range(len(dx.shape))]
-                dx_crop = dx[..., :min_shape[-3], :min_shape[-2], :min_shape[-1]]
-                dy_crop = dy[..., :min_shape[-3], :min_shape[-2], :min_shape[-1]]
-                dz_crop = dz[..., :min_shape[-3], :min_shape[-2], :min_shape[-1]]
-                norm = np.sqrt(dx_crop**2 + dy_crop**2 + dz_crop**2 + eps2)
-                px_full[..., :min_shape[-3], :min_shape[-2], :min_shape[-1]] = dx_crop / norm
-                py_full[..., :min_shape[-3], :min_shape[-2], :min_shape[-1]] = dy_crop / norm
-                pz_full[..., :min_shape[-3], :min_shape[-2], :min_shape[-1]] = dz_crop / norm
-            else:
-                # Anisotropic TV - treat each axis independently
-                if self.use_x:
-                    norm_x = np.sqrt(dx**2 + eps2)
-                    px_full[..., :, :, :-1] = dx / norm_x
-                if self.use_y:
-                    norm_y = np.sqrt(dy**2 + eps2)
-                    py_full[..., :, :-1, :] = dy / norm_y
-                if self.use_z:
-                    norm_z = np.sqrt(dz**2 + eps2)
-                    pz_full[..., :-1, :, :] = dz / norm_z
-
-        div_p = self._div(px_full, py_full, pz_full, x_t.shape)
-        # gradient is λ_s * (-div)
-        return self.lam * (-div_p)
+        grad = _zeros_like(x_t)
+        for dim in self._dims(x_t):
+            diff = _forward_diff(x_t, dim)
+            edge_grad = _smooth_norm_grad(diff, self.eps)
+            _add_forward_diff_adjoint_(grad, edge_grad, dim)
+        return self.lam * grad
 
     def loss_x_t(self, x_t, t, algo):
-        dx, dy, dz = _forward_grads(x_t)
-        eps2 = self.eps * self.eps
-
-        if _is_tensor(x_t):
-            tv = 0.0
-            # When all axes selected, use coupled norm
-            if self.use_x and self.use_y and self.use_z:
-                min_shape = [min(dx.shape[i], dy.shape[i], dz.shape[i]) for i in range(len(dx.shape))]
-                dx_crop = dx[..., :min_shape[-3], :min_shape[-2], :min_shape[-1]]
-                dy_crop = dy[..., :min_shape[-3], :min_shape[-2], :min_shape[-1]]
-                dz_crop = dz[..., :min_shape[-3], :min_shape[-2], :min_shape[-1]]
-                tv = torch.sqrt(dx_crop**2 + dy_crop**2 + dz_crop**2 + eps2).sum()
-            else:
-                # Anisotropic - sum independent norms
-                if self.use_x:
-                    tv = tv + torch.sqrt(dx**2 + eps2).sum()
-                if self.use_y:
-                    tv = tv + torch.sqrt(dy**2 + eps2).sum()
-                if self.use_z:
-                    tv = tv + torch.sqrt(dz**2 + eps2).sum()
-            return float(self.lam * tv.detach().cpu().item() if isinstance(tv, torch.Tensor) else self.lam * tv)
-        else:
-            tv = 0.0
-            # When all axes selected, use coupled norm
-            if self.use_x and self.use_y and self.use_z:
-                min_shape = [min(dx.shape[i], dy.shape[i], dz.shape[i]) for i in range(len(dx.shape))]
-                dx_crop = dx[..., :min_shape[-3], :min_shape[-2], :min_shape[-1]]
-                dy_crop = dy[..., :min_shape[-3], :min_shape[-2], :min_shape[-1]]
-                dz_crop = dz[..., :min_shape[-3], :min_shape[-2], :min_shape[-1]]
-                tv = np.sqrt(dx_crop**2 + dy_crop**2 + dz_crop**2 + eps2).sum()
-            else:
-                # Anisotropic - sum independent norms
-                if self.use_x:
-                    tv = tv + np.sqrt(dx**2 + eps2).sum()
-                if self.use_y:
-                    tv = tv + np.sqrt(dy**2 + eps2).sum()
-                if self.use_z:
-                    tv = tv + np.sqrt(dz**2 + eps2).sum()
-            return float(self.lam * tv)
+        del t, algo
+        value = 0.0
+        for dim in self._dims(x_t):
+            value = value + _smooth_norm(_forward_diff(x_t, dim), self.eps)
+        return self.lam * _to_float(value)
 
 
 class SmoothTemporalTV(TemporalPrior):
+    """R_seq(x) = lam * sum_{t=1}^{T-1} h(x_t - x_{t-1})."""
+
     def __init__(self, lam=1.0, eps=1e-3):
-        """
-        lam: temporal regularization weight λ_t
-        eps: smoothing parameter ε for sqrt(Δ^2 + eps^2)
-        """
-        self.lam = lam
-        self.eps = eps
+        self.lam = float(lam)
+        self.eps = float(eps)
+
+    def _cached_x(self, algo, t, like):
+        x_cache = getattr(algo, "_x_cache", {})
+        if t not in x_cache:
+            return None
+        return _match_type(x_cache[t], like)
 
     def grad_x_t(self, x_t, t, algo):
-        """
-        x_t: x_t at time index t (torch or numpy), shape (..., D, H, W)
-        algo: must expose algo._x_cache (dict: frame index -> cached x_t)
-              and algo.T (total number of frames)
-        """
-        T = algo.T
-        g = 0.0
+        if self.lam == 0.0:
+            return 0.0
 
-        if t > 0 and (t - 1) in algo._x_cache:
-            x_prev = algo._x_cache[t - 1]
-            diff_prev = x_t - x_prev
-            if _is_tensor(x_t):
-                term_prev = diff_prev / torch.sqrt(diff_prev**2 + self.eps**2)
-            else:
-                term_prev = diff_prev / np.sqrt(diff_prev**2 + self.eps**2)
-            g = g + term_prev
+        grad = 0.0
+        x_prev = self._cached_x(algo, t - 1, x_t)
+        if x_prev is not None:
+            grad = grad + _smooth_norm_grad(x_t - x_prev, self.eps)
 
-        if t < T - 1 and (t + 1) in algo._x_cache:
-            x_next = algo._x_cache[t + 1]
-            diff_next = x_t - x_next
-            if _is_tensor(x_t):
-                term_next = diff_next / torch.sqrt(diff_next**2 + self.eps**2)
-            else:
-                term_next = diff_next / np.sqrt(diff_next**2 + self.eps**2)
-            g = g + term_next
+        x_next = self._cached_x(algo, t + 1, x_t)
+        if x_next is not None:
+            grad = grad - _smooth_norm_grad(x_next - x_t, self.eps)
 
-        return self.lam * g
+        return self.lam * grad
 
     def loss_x_t(self, x_t, t, algo):
-        T = algo.T
-        val = 0.0
-        if t < T - 1 and (t + 1) in algo._x_cache:
-            diff = algo._x_cache[t + 1] - x_t
-            if _is_tensor(x_t):
-                tv = torch.sqrt(diff**2 + self.eps**2).sum()
-                val += tv.detach().cpu().item()
-            else:
-                tv = np.sqrt(diff**2 + self.eps**2).sum()
-                val += tv
+        x_next = self._cached_x(algo, t + 1, x_t)
+        if x_next is None:
+            return 0.0
+        return self.lam * _to_float(_smooth_norm(x_next - x_t, self.eps))
 
-        return float(self.lam * val)
+
+# ---------------------------------------------------------------------------
+# R_Phi and R_theta
+# ---------------------------------------------------------------------------
+
+
+class SmoothTemporalPrior(VariantParamPrior):
+    """R_Phi(Phi) = lam * sum_{t=1}^{T-1} h(phi_t - phi_{t-1}).
+
+    This is a generic explicit temporal regularizer for any single
+    tensor-valued phi_t stored in ``optimizer.time_variant_params[t][0]``.
+    """
+
+    def __init__(self, lam=1.0, eps=1e-3):
+        self.lam = float(lam)
+        self.eps = float(eps)
+
+    def grad_phi_t(self, phi_t, t, algo):
+        if self.lam == 0.0:
+            return 0.0
+
+        grad = 0.0
+        phi_prev = _variant_param(algo, t - 1, like=phi_t)
+        if phi_prev is not None:
+            grad = grad + _smooth_norm_grad(phi_t - phi_prev, self.eps)
+
+        phi_next = _variant_param(algo, t + 1, like=phi_t)
+        if phi_next is not None:
+            grad = grad - _smooth_norm_grad(phi_next - phi_t, self.eps)
+
+        return self.lam * grad
+
+    def loss_phi_t(self, phi_t, t, algo):
+        phi_next = _variant_param(algo, t + 1, like=phi_t)
+        if phi_next is None:
+            return 0.0
+        return self.lam * _to_float(_smooth_norm(phi_next - phi_t, self.eps))
+
+
+class VariantL2Prior(VariantParamPrior):
+    """R_Phi(phi_t) = 0.5 * lam * ||phi_t||_2^2, applied per frame."""
+
+    def __init__(self, lam=1.0):
+        self.lam = float(lam)
+
+    def grad_phi_t(self, phi_t, t, algo):
+        del t, algo
+        return self.lam * phi_t
+
+    def loss_phi_t(self, phi_t, t, algo):
+        del t, algo
+        return 0.5 * self.lam * _to_float((phi_t * phi_t).sum())
+
+
+class InvariantL2Prior(InvariantParamPrior):
+    """R_theta(theta) = 0.5 * lam * ||theta||_2^2."""
+
+    def __init__(self, lam=1.0):
+        self.lam = float(lam)
+
+    def grad_theta(self, theta, algo):
+        del algo
+        return self.lam * theta
+
+    def loss_theta(self, theta, algo):
+        del algo
+        return 0.5 * self.lam * _to_float((theta * theta).sum())
+
+
+__all__ = [
+    "TSDPrior",
+    "ImageSpacePrior",
+    "ZeroPrior",
+    "SpatialPrior",
+    "TemporalPrior",
+    "VariantParamPrior",
+    "InvariantParamPrior",
+    "SmoothSpatialTV",
+    "SmoothTemporalTV",
+    "SmoothTemporalPrior",
+    "VariantL2Prior",
+    "InvariantL2Prior",
+]
