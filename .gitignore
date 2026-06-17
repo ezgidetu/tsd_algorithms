@@ -6,7 +6,6 @@
 __pycache__/
 models/guided_diffusion/
 models/pretrained/
-mirt_old.py
+*_old.py
 algorithm_base.py
 tddip_naive.py
-VERSION
