@@ -1,11 +1,7 @@
 """Multi-GPU engine for TSDAlgorithm — frames distributed over GPUs.
 
-This module is the software side of the "Multi-GPU Logic" section in
-CLAUDE.tex.  algo.py stays close to the math (the three maps Ψ, Γ, H);
-everything about worker processes, shared memory and gradient exchange
-lives here.
-
-Per Table 2 (state placement): shared/time-invariant params θ get a copy
+Everything about worker processes, shared memory and gradient exchange
+lives here. Shared/time-invariant params θ get a copy
 on every GPU; everything attached to a frame index (per-frame params φ_t,
 hidden states h_t, projectors, measurements) lives only on the GPU that
 owns that frame.  The only per-iteration communication is the reduce of
@@ -14,11 +10,24 @@ the shared-parameter gradient — a sum over frames (Table 1, Q2).
 
 from multiprocessing.shared_memory import SharedMemory
 import torch.multiprocessing as _mp
+import torch.distributed as dist
 import importlib
 import os
+import socket
 
 import numpy as np
 import torch
+
+from tomosipo_dynamic.DynamicData import is_dynamic_data
+
+
+def _free_port():
+    """Pick a currently-free TCP port for the NCCL rendezvous."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
 
 
 # ---------------------------------------------------------------------------
@@ -31,25 +40,22 @@ import torch
 # time-invariant params and the variant params are synced from SHM once at startup.
 # After that they evolve in sync with the main process via gradient updates.
 #
-# CUDA IPC gradient exchange (no SHM for gradients):
+# Gradient exchange: NCCL all-reduce (replaces the old gather-to-main + broadcast
+# star, which bottlenecked on GPU 0's single uplink — O(N) traffic there).
 #
-#   Phase 1  ('compute')
-#     - zero_grad; run update_frame for each assigned frame
-#     - put (device_id, g_inv_gpu, variant_grads, frame_losses) in result_q
-#       (PyTorch ForkingPickler handles CUDA IPC without D2H and SHM write)
-#       Here main receives #device many tensors, launches concurrent H2D to GPU 0
-#       using separate CUDA streams. All PCIe links run in parallel.
+#   One 'step' task per iteration:
+#     - zero_grad; run update_frame for each assigned frame (accumulates the
+#       shared-parameter gradient θ-grad summed over this rank's frames, plus
+#       per-frame variant grads).
+#     - θ-grad: every rank calls dist.all_reduce(SUM) → all ranks hold the total
+#       θ-grad (sum over all frames); each then steps its optimizer. Bandwidth-
+#       optimal, uses all links in parallel.
+#     - variant grads + losses are still sent to main so it keeps the full
+#       per-frame state current for eval/save/output (φ is tiny vs the 0.5 GB θ).
 #
-#   Phase 2  ('apply', total_grad_tensor)
-#     - receive from task_q (IPC-mapped GPU tensor from main's device)
-#     - .to(dev) — GPU-to-GPU via PCIe P2P or system-memory staging
-#     - set as time_invariant_grads[0]; call optimizer.step()
-#       Here main puts total_grad in task_qs, workers receive and
-#       do concurrent .to(dev) on their own PCIe links
-#
-# Because all workers start from the same initial time-invariant params and apply identical
-# total_grad each step, their local time-invariant params copies remain identical to
-# the main process's time-invariant params at all times.  No per-step broadcast is needed.
+# Main is rank 0 (it also owns device-0's frame block, see _compute_local_block),
+# so it participates in the same all-reduce and stays in sync — no separate
+# broadcast. DDS / no-θ algorithms skip the all-reduce (per-frame CG step is local).
 # ---------------------------------------------------------------------------
 
 def _instantiate_algo(algo_cls, A_worker, y_tensor, config_worker):
@@ -79,8 +85,8 @@ def _mp_worker_fn(init_dict, task_q, result_q):
     var_shm        (var_numel,)       main → workers  ONE-TIME init
     y_shm          (T, *proj_shape)   constant        one-time init
 
-    Gradient exchange uses CUDA IPC via torch.multiprocessing queues.
-    Result tuple: (device_id, grad_x_send_buf, variant_grads, frame_losses, frame_data)
+    θ-grad is all-reduced over NCCL; only small state returns to main.
+    Result tuple: (device_id, variant_grads, frame_losses, frame_data)
     """
     import sys
     sys.path.insert(0, init_dict['project_root'])
@@ -113,6 +119,7 @@ def _mp_worker_fn(init_dict, task_q, result_q):
 
     # --- reconstruct operator and algorithm on this GPU ---
     dev = torch.device(f'cuda:{device_id}')
+    torch.cuda.set_device(device_id)   # bind this rank's default device (NCCL uses it)
     A_worker = dynamicoperator(**A_kwargs, devices=[device_id])
 
     y_np = np.array(y_arr, dtype=np.float32)
@@ -151,19 +158,23 @@ def _mp_worker_fn(init_dict, task_q, result_q):
     for shm in (y_shm, inv_shm, var_shm, h_shm):
         shm.close()
 
-    # Persistent GPU send buffer for Phase 1 gradient IPC.
-    grad_x_send_buf = torch.zeros(inv_numel, device=dev, dtype=torch.float32)
+    # Join the NCCL process group for θ-grad all-reduce (has-θ algorithms, N>1).
+    use_nccl = (not no_inv) and init_dict.get('world_size', 1) > 1
+    if use_nccl:
+        os.environ['MASTER_ADDR'] = init_dict['master_addr']
+        os.environ['MASTER_PORT'] = str(init_dict['master_port'])
+        dist.init_process_group('nccl', rank=init_dict['rank'],
+                                world_size=init_dict['world_size'])
 
     # ------------------------------------------------------------------
-    # Main loop
+    # Main loop — one 'step' task per iteration
     # ------------------------------------------------------------------
     while True:
         task = task_q.get()
         if task is None:            # shutdown
             break
 
-        # ---- Phase 1: compute gradients --------------------------------
-        if isinstance(task, tuple) and task[0] == 'compute':
+        if isinstance(task, tuple) and task[0] == 'step':
             halo = task[1]
             algo._optimizer.zero_grad()
             frame_results_local = {}
@@ -183,33 +194,13 @@ def _mp_worker_fn(init_dict, task_q, result_q):
                     frame_result = algo.update_frame(t)
                     frame_results_local[t] = frame_result
                     frame_losses[t] = algo._frame_result_loss(frame_result)
-
-            # Synchronize before reading gradients.
             torch.cuda.synchronize(dev)
 
-            if not no_inv:
-                g_flat = algo.get_time_invariant_grad_flat()
-                grad_x_send_buf.copy_(g_flat)
-                del g_flat
-            inv_grad_to_send = grad_x_send_buf if not no_inv else None
-
-            variant_grads = {}
-            if algo._optimizer.time_variant_grads:
-                for t in my_frames:
-                    g_var = algo._optimizer.time_variant_grads[t]
-                    if g_var is not None and len(g_var) > 0 and g_var[0] is not None:
-                        variant_grads[t] = g_var[0].detach().cpu()
-                    else:
-                        variant_grads[t] = None
-
-            # For no-inv algorithms (DDS): run the per-frame optimizer step
-            # (CG) locally, then advance this worker's own h_t via hidden_step
-            # so the next step's prior_map reads the correct noisy state.
-            # Deterministic noise keeps each worker's h_t identical to main's.
-            # x_tilde (= phi_t this step) is still sent so main runs the same
-            # hidden_step over all frames and ends with the full reconstruction.
             frame_data = {}
+            variant_grads = {}
             if no_inv:
+                # DDS: per-frame CG step is local (no shared θ to reduce); advance
+                # this worker's h_t and send x_tilde so main assembles the full recon.
                 algo._optimizer.step()
                 for t in my_frames:
                     x_tilde = algo._optimizer.time_variant_params[t][0].detach().cpu().clone()
@@ -222,26 +213,23 @@ def _mp_worker_fn(init_dict, task_q, result_q):
                                    if isinstance(eps_t, torch.Tensor) else eps_t)
                     frame_data[t] = (x_tilde, eps)
                 algo.hidden_step(algo.current_state(), frame_results_local)
-
-            result_q.put((device_id, inv_grad_to_send, variant_grads, frame_losses, frame_data))
-
-        # ---- Phase 2: apply total gradient update ----------------------
-        elif isinstance(task, tuple) and task[0] == 'apply':
-            _, total_grad_ipc = task
-
-            if total_grad_ipc is not None:
-                total_grad_local = total_grad_ipc.to(dev)
+            else:
+                # Read this block's variant grads (to send to main for its full
+                # state), then all-reduce the θ-grad and step.
+                if algo._optimizer.time_variant_grads:
+                    for t in my_frames:
+                        g_var = algo._optimizer.time_variant_grads[t]
+                        variant_grads[t] = (g_var[0].detach().cpu()
+                                            if g_var and len(g_var) > 0 and g_var[0] is not None
+                                            else None)
+                gflat = algo.get_time_invariant_grad_flat()
+                if use_nccl:
+                    dist.all_reduce(gflat, op=dist.ReduceOp.SUM)
+                algo.set_time_invariant_grad_flat(gflat)
+                algo._optimizer.step()        # θ (all-reduced) + this block's φ
                 torch.cuda.synchronize(dev)
 
-                algo.set_time_invariant_grad_flat(total_grad_local)
-                algo._optimizer.step()
-                torch.cuda.synchronize(dev)
-
-                algo._optimizer.time_invariant_grads[0] = None
-                del total_grad_local, total_grad_ipc
-            # else: no-inv algorithm (DDS) — step already ran in Phase 1; no-op.
-
-            result_q.put(device_id)
+            result_q.put((device_id, variant_grads, frame_losses, frame_data))
 
 
 # ---------------------------------------------------------------------------
@@ -298,7 +286,13 @@ class MultiGPUMixin:
         h_flat  = self.get_hidden_state_flat()
         h_numel = h_flat.numel() if h_flat is not None else 0
 
-        y_cpu = self._y if isinstance(self._y, torch.Tensor) else torch.as_tensor(self._y)
+        if is_dynamic_data(self._y):
+            # Workers read y from SHM (full stack, one-time init), so a
+            # streaming y must be materialized here; the single-GPU path
+            # keeps it lazy.
+            y_cpu = torch.as_tensor(self._y.materialize(device="cpu"))
+        else:
+            y_cpu = self._y if isinstance(self._y, torch.Tensor) else torch.as_tensor(self._y)
         if y_cpu.is_cuda:
             y_cpu = y_cpu.cpu()
         y_np    = np.array(y_cpu, dtype=np.float32)
@@ -347,6 +341,12 @@ class MultiGPUMixin:
         self._main_frames = frame_lists[0]
         self._has_inv     = inv_numel > 0
 
+        # NCCL rendezvous for θ-grad all-reduce (has-θ algorithms, N>1). Main is
+        # rank 0 (it owns device-0's block), workers w are ranks 1..N-1.
+        self._use_nccl = self._has_inv and n_gpus > 1
+        master_addr    = '127.0.0.1'
+        master_port    = _free_port()
+
         self._workers          = []
         self._worker_task_qs   = []
         self._worker_result_qs = []
@@ -381,6 +381,10 @@ class MultiGPUMixin:
                 'algo_cls_module': algo_cls.__module__,
                 'algo_cls_name':   algo_cls.__name__,
                 'config_dict':     config_dict,
+                'rank':            w,
+                'world_size':      n_gpus,
+                'master_addr':     master_addr,
+                'master_port':     master_port,
             }
 
             proc = ctx.Process(target=self._worker_fn,
@@ -390,6 +394,13 @@ class MultiGPUMixin:
             self._workers.append(proc)
             self._worker_task_qs.append(task_q)
             self._worker_result_qs.append(result_q)
+
+        # Main joins the group as rank 0 (blocks until all workers rendezvous).
+        if self._use_nccl:
+            os.environ['MASTER_ADDR'] = master_addr
+            os.environ['MASTER_PORT'] = str(master_port)
+            torch.cuda.set_device(self._A._devices[0])
+            dist.init_process_group('nccl', rank=0, world_size=n_gpus)
 
     def _build_config_dict(self):
         """Serialise self._config into a picklable dict for worker processes."""
@@ -417,6 +428,9 @@ class MultiGPUMixin:
             proc.join(timeout=10)
             if proc.is_alive():
                 proc.terminate()
+        if getattr(self, '_use_nccl', False) and dist.is_initialized():
+            try: dist.destroy_process_group()
+            except Exception: pass
         for shm in getattr(self, '_shm_blocks', []):
             try: shm.close(); shm.unlink()
             except Exception: pass
@@ -434,7 +448,9 @@ class MultiGPUMixin:
         main's current (post-last-step) state — the Jacobi neighbors at step
         start.  Workers regenerate x_{t±1} from these + replicated θ.
         """
-        if not frames:
+        # No per-frame variant params (e.g. TDDIP: neighbours are regenerable
+        # from deterministic z + the all-reduced θ) → nothing to exchange.
+        if not frames or not self._optimizer.time_variant_params:
             return {}
         halo = {}
         for t_nb in (frames[0] - 1, frames[-1] + 1):
@@ -485,41 +501,46 @@ class MultiGPUMixin:
         return g_inv, losses, fr, frame_data
 
     def _multi_gpu_batch(self, t_list):
-        """Two-phase exchange; the main process doubles as the device-0 worker."""
+        """One-step SPMD batch.
+
+        Every rank computes its frame block; the θ-grad is all-reduced across
+        ranks (main = rank 0); each rank steps.  Variant grads gather to main
+        (tiny) so it keeps the full per-frame state for eval/save/output.
+        """
         meta          = self._worker_meta
         frame_lists   = meta['frame_lists']
         worker_frames = meta['worker_frames']
         windowed = self.data_consistency_map_temporal_scope == 'windowed'
 
-        # Worker lists are aligned with frame_lists[1:].
-        active = [i for i, frames in enumerate(worker_frames)
-                  if any(t in t_list for t in frames)]
+        # Every rank must join the same all_reduce collective each step, and
+        # multi-GPU runs full batches (each rank computes its whole block), so
+        # all workers participate.  (Worker lists align with frame_lists[1:].)
+        active = list(range(len(worker_frames)))
 
-        # ---- Phase 1: kick off workers, then compute device-0's block here ----
+        # ---- signal workers, then compute device-0's block here ----
         for i in active:
             halo = self._halo_for_worker(worker_frames[i]) if windowed else {}
-            self._worker_task_qs[i].put(('compute', halo))
+            self._worker_task_qs[i].put(('step', halo))
 
         main_g_inv, all_losses, _main_fr, all_frame_data = \
             self._compute_local_block(frame_lists[0], t_list, windowed)
 
-        worker_results = [self._worker_result_qs[i].get() for i in active]
+        # ---- all-reduce θ-grad across all ranks (rank 0 = main) ----
+        if self._has_inv:
+            gflat = main_g_inv
+            if self._use_nccl:
+                dist.all_reduce(gflat, op=dist.ReduceOp.SUM)
+            self.set_time_invariant_grad_flat(gflat)
 
-        # ---- Reduce θ-grad: device-0 (local) + every worker ----
+        # ---- collect workers' variant grads / losses / DDS frame_data ----
         all_vgrads = {}
-        total_grad = main_g_inv
-        for (_, g_inv_gpu, variant_grads, frame_losses, frame_data) in worker_results:
+        for i in active:
+            _, variant_grads, frame_losses, frame_data = self._worker_result_qs[i].get()
             all_losses.update(frame_losses)
             all_vgrads.update(variant_grads)
             all_frame_data.update(frame_data)
-            if g_inv_gpu is not None:
-                g = g_inv_gpu.to(self.device, copy=True)
-                total_grad = g if total_grad is None else total_grad.add_(g)
-        del worker_results
 
-        if total_grad is not None:
-            self.set_time_invariant_grad_flat(total_grad)
-        # Worker frames' variant grads (main's own are already in the optimizer).
+        # Worker frames' variant grads (main's own block grads already set).
         if self._optimizer.time_variant_grads and not all_frame_data:
             for t, g_cpu in all_vgrads.items():
                 if g_cpu is not None:
@@ -537,14 +558,7 @@ class MultiGPUMixin:
                     if isinstance(eps_cpu, torch.Tensor) else eps_cpu
                 )
 
-        # ---- Phase 2: broadcast total θ-grad; workers apply + step ----
-        for i in active:
-            self._worker_task_qs[i].put(('apply', total_grad))
-        for i in active:
-            self._worker_result_qs[i].get()
-
-        # Main's invariant-param update (skipped for no-inv: its block already
-        # stepped in _compute_local_block, like the workers did in Phase 1).
+        # ---- main steps (θ all-reduced + all φ); no-inv already stepped ----
         if self._has_inv:
             self._apply_invariant_prior()
             self._opt_vars = self._optimizer.step()

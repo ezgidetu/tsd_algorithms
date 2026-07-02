@@ -2,9 +2,9 @@ seed: 0
 gpu_num: 0
 
 # Optimization
-lr_inv: 1.0e-5
+lr_inv: 3.0e-5
 lr_var: 5.0e-5
-n_iter: 200
+n_iter: 600
 frame_sampling: ordered
 
 # Logging

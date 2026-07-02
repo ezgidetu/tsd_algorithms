@@ -277,6 +277,55 @@ class SmoothTemporalPrior(VariantParamPrior):
         return self.lam * _to_float(_smooth_norm(phi_next - phi_t, self.eps))
 
 
+def _second_diff(algo, k, like):
+    """Central second difference phi_{k+1} - 2 phi_k + phi_{k-1}, or None when
+    either neighbour of k is out of range."""
+    phi_prev = _variant_param(algo, k - 1, like=like)
+    phi_k    = _variant_param(algo, k,     like=like)
+    phi_next = _variant_param(algo, k + 1, like=like)
+    if phi_prev is None or phi_k is None or phi_next is None:
+        return None
+    return phi_next - 2.0 * phi_k + phi_prev
+
+
+class SmoothCurvatureTemporalPrior(VariantParamPrior):
+    """Second-difference R_Phi(Phi) = lam * sum_t h(phi_{t+1} - 2 phi_t + phi_{t-1}).
+
+    Penalizes the *curvature* (acceleration) of the motion trajectory rather
+    than its velocity, so a constant-velocity ramp is left unpenalized and only
+    jitter/curvature is smoothed.  This is the natural prior for a smooth
+    trajectory (linear sweep + gentle oscillation) that the first-difference
+    SmoothTemporalPrior would otherwise bias toward constant motion.
+    """
+
+    def __init__(self, lam=1.0, eps=1e-3):
+        self.lam = float(lam)
+        self.eps = float(eps)
+
+    def grad_phi_t(self, phi_t, t, algo):
+        if self.lam == 0.0:
+            return 0.0
+        # phi_t enters the curvature terms centered at t-1, t, t+1 with weights
+        # +1, -2, +1 (the D^T D stencil of the second-difference operator).
+        grad = 0.0
+        d_prev = _second_diff(algo, t - 1, phi_t)
+        if d_prev is not None:
+            grad = grad + _smooth_norm_grad(d_prev, self.eps)
+        d_cent = _second_diff(algo, t, phi_t)
+        if d_cent is not None:
+            grad = grad - 2.0 * _smooth_norm_grad(d_cent, self.eps)
+        d_next = _second_diff(algo, t + 1, phi_t)
+        if d_next is not None:
+            grad = grad + _smooth_norm_grad(d_next, self.eps)
+        return self.lam * grad
+
+    def loss_phi_t(self, phi_t, t, algo):
+        d = _second_diff(algo, t, phi_t)
+        if d is None:
+            return 0.0
+        return self.lam * _to_float(_smooth_norm(d, self.eps))
+
+
 class VariantL2Prior(VariantParamPrior):
     """R_Phi(phi_t) = 0.5 * lam * ||phi_t||_2^2, applied per frame."""
 

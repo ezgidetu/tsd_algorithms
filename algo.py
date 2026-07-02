@@ -37,7 +37,7 @@ class TSDAlgorithm(MultiGPUMixin):
     # neighbor case is handled "in chunks", not by caching all T like 'global').
     # Both knobs are overridable via config.
     temporal_radius     = 1   # halo width R for the 'windowed' scope (TV: t±1)
-    temporal_chunk_size = 4   # active frames processed per chunk
+    temporal_chunk_size = 2   # active frames processed per chunk
 
     # Note: Diffusion methods need the full active subsequence every iteration
     # so that all hidden states share the same τ_k (when run() partitions the
@@ -69,7 +69,13 @@ class TSDAlgorithm(MultiGPUMixin):
             )
             self.B = getattr(self._config, "batch_size", A.num_bins)
 
-            if isinstance(self._y, torch.Tensor):
+            if is_dynamic_data(self._y):
+                # Streaming y: frames are pulled on demand via self._y[t], so
+                # host residency stays O(active frames) instead of O(T).  No
+                # whole-stack pin_memory; per-frame H2D degrades to blocking.
+                self.backend = ("torch" if isinstance(self._y[0], torch.Tensor)
+                                else "numpy")
+            elif isinstance(self._y, torch.Tensor):
                 self.backend = "torch"
                 if self._y.device.type == "cpu" and not self._y.is_pinned():
                     self._y = self._y.pin_memory()
@@ -78,7 +84,7 @@ class TSDAlgorithm(MultiGPUMixin):
             else:
                 raise TypeError(
                     f"Unsupported data type for y: {type(self._y)!r}. "
-                    "Expected torch.Tensor or np.ndarray."
+                    "Expected torch.Tensor, np.ndarray or DynamicData."
                 )
 
             # Auto-wrap plain torch optimizers so the rest of the framework

@@ -32,9 +32,8 @@ from tsd_algorithms.optim import TSDOptimizer
 def _mp_worker_fn_bench(init_dict, task_q, result_q):
     """
     Instrumented worker — one per GPU.  Mirrors parallel._mp_worker_fn but with
-    CUDA-event timing.  Result tuple gains a 6th element:
-      (device_id, grad_x_send_buf, variant_grads, frame_losses, frame_data,
-       sub_phase_times)
+    CUDA-event timing.  Result tuple gains a trailing element:
+      (device_id, variant_grads, frame_losses, frame_data, sub_phase_times)
 
     sub_phase_times is a dict {'prior_map': [...],
     'data_consistency_map': [...]} of per-frame seconds, or None when
@@ -74,6 +73,7 @@ def _mp_worker_fn_bench(init_dict, task_q, result_q):
 
     # --- reconstruct operator and algorithm on this GPU ---
     dev = torch.device(f'cuda:{device_id}')
+    torch.cuda.set_device(device_id)   # bind this rank's default device (NCCL uses it)
     A_worker = dynamicoperator(**A_kwargs, devices=[device_id])
 
     y_np = np.array(y_arr, dtype=np.float32)
@@ -112,19 +112,25 @@ def _mp_worker_fn_bench(init_dict, task_q, result_q):
     for shm in (y_shm, inv_shm, var_shm, h_shm):
         shm.close()
 
-    # Persistent GPU send buffer for Phase 1 gradient IPC.
-    grad_x_send_buf = torch.zeros(inv_numel, device=dev, dtype=torch.float32)
+    # Join the NCCL process group for θ-grad all-reduce (has-θ, N>1).
+    import os
+    import torch.distributed as dist
+    use_nccl = (not no_inv) and init_dict.get('world_size', 1) > 1
+    if use_nccl:
+        os.environ['MASTER_ADDR'] = init_dict['master_addr']
+        os.environ['MASTER_PORT'] = str(init_dict['master_port'])
+        dist.init_process_group('nccl', rank=init_dict['rank'],
+                                world_size=init_dict['world_size'])
 
     # ------------------------------------------------------------------
-    # Main loop
+    # Main loop — one 'step' task per iteration
     # ------------------------------------------------------------------
     while True:
         task = task_q.get()
         if task is None:            # shutdown
             break
 
-        # ---- Phase 1: compute gradients --------------------------------
-        if isinstance(task, tuple) and task[0] == 'compute':
+        if isinstance(task, tuple) and task[0] == 'step':
             halo = task[1]
             _t0 = _time.perf_counter()
             algo._optimizer.zero_grad()
@@ -154,34 +160,16 @@ def _mp_worker_fn_bench(init_dict, task_q, result_q):
                     x_t, aux_t = algo._prior_map_for_frame(t, requires_grad=True, state=state)
                     if bench: e1.record()
                     frame_result = algo.data_consistency_map(t, x_t, aux_t, state)
-                    if algo.data_consistency_map_temporal_scope != 'frame-wise':
-                        algo._x_cache[t] = x_t.detach() if isinstance(x_t, torch.Tensor) else x_t
                     frame_results_local[t] = frame_result
                     frame_losses[t] = algo._frame_result_loss(frame_result)
                     if bench:
                         e2.record()
                         _ev.append((e0, e1, e2))
-
-            # Synchronize before reading gradients.
             torch.cuda.synchronize(dev)
             _t_compute = _time.perf_counter()
 
-            if not no_inv:
-                g_flat = algo.get_time_invariant_grad_flat()
-                grad_x_send_buf.copy_(g_flat)
-                del g_flat
-            inv_grad_to_send = grad_x_send_buf if not no_inv else None
-
-            variant_grads = {}
-            if algo._optimizer.time_variant_grads:
-                for t in my_frames:
-                    g_var = algo._optimizer.time_variant_grads[t]
-                    if g_var is not None and len(g_var) > 0 and g_var[0] is not None:
-                        variant_grads[t] = g_var[0].detach().cpu()
-                    else:
-                        variant_grads[t] = None
-
             frame_data = {}
+            variant_grads = {}
             if no_inv:
                 algo._optimizer.step()
                 for t in my_frames:
@@ -195,6 +183,19 @@ def _mp_worker_fn_bench(init_dict, task_q, result_q):
                                    if isinstance(eps_t, torch.Tensor) else eps_t)
                     frame_data[t] = (x_tilde, eps)
                 algo.hidden_step(algo.current_state(), frame_results_local)
+            else:
+                if algo._optimizer.time_variant_grads:
+                    for t in my_frames:
+                        g_var = algo._optimizer.time_variant_grads[t]
+                        variant_grads[t] = (g_var[0].detach().cpu()
+                                            if g_var and len(g_var) > 0 and g_var[0] is not None
+                                            else None)
+                gflat = algo.get_time_invariant_grad_flat()
+                if use_nccl:
+                    dist.all_reduce(gflat, op=dist.ReduceOp.SUM)
+                algo.set_time_invariant_grad_flat(gflat)
+                algo._optimizer.step()
+                torch.cuda.synchronize(dev)
 
             sub_phase_times = None
             if bench and _ev:
@@ -204,32 +205,9 @@ def _mp_worker_fn_bench(init_dict, task_q, result_q):
                 }
 
             _t_prep = _time.perf_counter()
-            result_q.put((device_id, inv_grad_to_send, variant_grads, frame_losses, frame_data, sub_phase_times))
-            _t_put = _time.perf_counter()
+            result_q.put((device_id, variant_grads, frame_losses, frame_data, sub_phase_times))
             print(f"[Worker {device_id}] compute={_t_compute-_t0:.3f}s  "
-                  f"prep={_t_prep-_t_compute:.3f}s  put={_t_put-_t_prep:.3f}s", flush=True)
-
-        # ---- Phase 2: apply total gradient update ----------------------
-        elif isinstance(task, tuple) and task[0] == 'apply':
-            _t0 = _time.perf_counter()
-            _, total_grad_ipc = task
-
-            if total_grad_ipc is not None:
-                total_grad_local = total_grad_ipc.to(dev)
-                torch.cuda.synchronize(dev)
-                _t_h2d = _time.perf_counter()
-
-                algo.set_time_invariant_grad_flat(total_grad_local)
-                algo._optimizer.step()
-                torch.cuda.synchronize(dev)
-                _t_step = _time.perf_counter()
-
-                algo._optimizer.time_invariant_grads[0] = None
-                del total_grad_local, total_grad_ipc
-
-                print(f"[Worker {device_id}] p2p={_t_h2d-_t0:.3f}s  "
-                      f"hidden_step={_t_step-_t_h2d:.3f}s", flush=True)
-            result_q.put(device_id)
+                  f"prep={_t_prep-_t_compute:.3f}s", flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -371,50 +349,55 @@ class BenchTSDAlgorithm(TSDAlgorithm):
         return frame_results
 
     def _multi_gpu_batch(self, t_list):
-        """Override: time phase1/reduce/phase2; main doubles as device-0 worker."""
+        """Override: one-step SPMD all-reduce, timed.
+
+        phase1 = main's block compute (workers compute concurrently);
+        reduce  = the θ-grad all_reduce (includes the worker-compute tail it
+                  synchronises on);  phase2 = variant-grad gather + main step.
+        """
+        import torch.distributed as dist
         meta          = self._worker_meta
         frame_lists   = meta['frame_lists']
         worker_frames = meta['worker_frames']
         bench         = getattr(self, '_bench_enabled', False)
         windowed = self.data_consistency_map_temporal_scope == 'windowed'
 
-        # Worker lists are aligned with frame_lists[1:].
-        active = [i for i, frames in enumerate(worker_frames)
-                  if any(t in t_list for t in frames)]
+        # All ranks must join the same all_reduce each step (full-batch multi-GPU).
+        active = list(range(len(worker_frames)))
 
         _t0 = _time.perf_counter()
 
-        # ---- Phase 1: kick off workers, then compute device-0's block here ----
+        # ---- signal workers, compute device-0's block here ----
         for i in active:
             halo = self._halo_for_worker(worker_frames[i]) if windowed else {}
-            self._worker_task_qs[i].put(('compute', halo))
+            self._worker_task_qs[i].put(('step', halo))
 
         main_g_inv, all_losses, _main_fr, all_frame_data = \
             self._compute_local_block(frame_lists[0], t_list, windowed)
-
-        worker_results = [self._worker_result_qs[i].get() for i in active]
         _t_phase1 = _time.perf_counter()
 
-        # ---- Reduce θ-grad: device-0 (local) + every worker ----
+        # ---- all-reduce θ-grad across all ranks (rank 0 = main) ----
+        if self._has_inv:
+            gflat = main_g_inv
+            if self._use_nccl:
+                dist.all_reduce(gflat, op=dist.ReduceOp.SUM)
+            self.set_time_invariant_grad_flat(gflat)
+        _t_reduce = _time.perf_counter()
+
+        # ---- collect workers' variant grads / losses / DDS frame_data ----
         all_vgrads = {}
-        total_grad = main_g_inv
-        for (_, g_inv_gpu, variant_grads, frame_losses, frame_data, sub_phase_times) in worker_results:
+        for i in active:
+            _, variant_grads, frame_losses, frame_data, sub_phase_times = \
+                self._worker_result_qs[i].get()
             all_losses.update(frame_losses)
             all_vgrads.update(variant_grads)
             all_frame_data.update(frame_data)
-            if g_inv_gpu is not None:
-                g = g_inv_gpu.to(self.device, copy=True)
-                total_grad = g if total_grad is None else total_grad.add_(g)
             if sub_phase_times is not None and bench:
                 bt = getattr(self, '_bench_timings', None)
                 if bt is not None:
                     for key, vals in sub_phase_times.items():
                         bt[key].extend(vals)
-        del worker_results
-        _t_reduce = _time.perf_counter()
 
-        if total_grad is not None:
-            self.set_time_invariant_grad_flat(total_grad)
         if self._optimizer.time_variant_grads and not all_frame_data:
             for t, g_cpu in all_vgrads.items():
                 if g_cpu is not None:
@@ -431,19 +414,15 @@ class BenchTSDAlgorithm(TSDAlgorithm):
                     eps_cpu.to(self.device, non_blocking=True)
                     if isinstance(eps_cpu, torch.Tensor) else eps_cpu
                 )
-        _t_prep = _time.perf_counter()
 
-        # ---- Phase 2: broadcast total θ-grad; workers apply + step ----
-        for i in active:
-            self._worker_task_qs[i].put(('apply', total_grad))
-        for i in active:
-            self._worker_result_qs[i].get()
+        if self._has_inv:
+            self._apply_invariant_prior()
+            self._opt_vars = self._optimizer.step()
         _t_phase2 = _time.perf_counter()
 
         print(f"[Main] phase1={_t_phase1-_t0:.3f}s  "
               f"reduce={_t_reduce-_t_phase1:.3f}s  "
-              f"prep={_t_prep-_t_reduce:.3f}s  "
-              f"phase2={_t_phase2-_t_prep:.3f}s  "
+              f"phase2={_t_phase2-_t_reduce:.3f}s  "
               f"total={_t_phase2-_t0:.3f}s", flush=True)
 
         if bench:
@@ -451,11 +430,7 @@ class BenchTSDAlgorithm(TSDAlgorithm):
             if bt is not None:
                 bt['phase1'].append(_t_phase1 - _t0)
                 bt['reduce'].append(_t_reduce - _t_phase1)
-                bt['phase2'].append(_t_phase2 - _t_prep)
-
-        if self._has_inv:
-            self._apply_invariant_prior()
-            self._opt_vars = self._optimizer.step()
+                bt['phase2'].append(_t_phase2 - _t_reduce)
 
         return float(np.mean([all_losses[t] for t in t_list]))
 
