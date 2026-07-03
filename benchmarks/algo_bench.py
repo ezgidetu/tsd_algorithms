@@ -52,7 +52,6 @@ def _mp_worker_fn_bench(init_dict, task_q, result_q):
     from tsd_algorithms.parallel import _instantiate_algo
 
     device_id   = init_dict['device_id']
-    my_frames   = init_dict['my_frames']
     A_kwargs    = init_dict['A_init_args']
     inv_numel   = init_dict['inv_numel']
     var_numel   = init_dict['var_numel']
@@ -83,11 +82,16 @@ def _mp_worker_fn_bench(init_dict, task_q, result_q):
     config_worker.device      = dev
     config_worker.gpu_num     = device_id   # needed by TSDAlgorithm.__init__
     config_worker.istest      = False
-    config_worker.batch_size  = A_worker.num_bins   # global T, not local slice
+    config_worker.batch_size  = init_dict['batch_size']   # global B, not local slice
     config_worker.save_period = 10_000_000
 
     mod      = importlib.import_module(init_dict['algo_cls_module'])
     algo_cls = getattr(mod, init_dict['algo_cls_name'])
+    # Reproduce the entry-point seeding (tddip()/mirt()/dds() seed right before
+    # constructing the solver) so init-time randomness the param sync does not
+    # cover — e.g. TD-DIP's latent trajectory z — is identical on every rank.
+    if hasattr(config_worker, 'seed'):
+        torch.manual_seed(config_worker.seed)
     algo     = _instantiate_algo(algo_cls, A_worker, y_tensor, config_worker)
 
     # ------------------------------------------------------------------
@@ -131,7 +135,10 @@ def _mp_worker_fn_bench(init_dict, task_q, result_q):
             break
 
         if isinstance(task, tuple) and task[0] == 'step':
-            halo = task[1]
+            # batch_frames = this rank's share of the sampled batch (may repeat
+            # a frame under with-replacement sampling; may be empty — the rank
+            # then contributes a zero θ-grad but still joins the all-reduce).
+            halo, batch_frames = task[1], task[2]
             _t0 = _time.perf_counter()
             algo._optimizer.zero_grad()
 
@@ -145,12 +152,12 @@ def _mp_worker_fn_bench(init_dict, task_q, result_q):
                 for t_nb, phi_nb in halo.items():
                     algo._optimizer.time_variant_params[t_nb][0].copy_(phi_nb.to(dev))
                 state = algo.current_state()
-                frame_results_local = algo._windowed_batch(my_frames, state)
+                frame_results_local = algo._windowed_batch(batch_frames, state)
                 frame_losses = {t: algo._frame_result_loss(frame_results_local[t])
-                                for t in my_frames}
+                                for t in batch_frames}
             else:
                 # update_frame inlined so CUDA events can bracket the two maps.
-                for t in my_frames:
+                for t in batch_frames:
                     if bench:
                         e0 = torch.cuda.Event(enable_timing=True)
                         e1 = torch.cuda.Event(enable_timing=True)
@@ -172,7 +179,7 @@ def _mp_worker_fn_bench(init_dict, task_q, result_q):
             variant_grads = {}
             if no_inv:
                 algo._optimizer.step()
-                for t in my_frames:
+                for t in frame_results_local:
                     x_tilde = algo._optimizer.time_variant_params[t][0].detach().cpu().clone()
                     eps = None
                     fr = frame_results_local.get(t)
@@ -185,7 +192,7 @@ def _mp_worker_fn_bench(init_dict, task_q, result_q):
                 algo.hidden_step(algo.current_state(), frame_results_local)
             else:
                 if algo._optimizer.time_variant_grads:
-                    for t in my_frames:
+                    for t in frame_results_local:
                         g_var = algo._optimizer.time_variant_grads[t]
                         variant_grads[t] = (g_var[0].detach().cpu()
                                             if g_var and len(g_var) > 0 and g_var[0] is not None
@@ -362,15 +369,18 @@ class BenchTSDAlgorithm(TSDAlgorithm):
         bench         = getattr(self, '_bench_enabled', False)
         windowed = self.data_consistency_map_temporal_scope == 'windowed'
 
-        # All ranks must join the same all_reduce each step (full-batch multi-GPU).
+        # All ranks must join the same all_reduce each step; each computes only
+        # its share of the sampled batch (empty share → zero θ-grad contribution).
         active = list(range(len(worker_frames)))
 
         _t0 = _time.perf_counter()
 
-        # ---- signal workers, compute device-0's block here ----
+        # ---- ship each worker its share, compute device-0's share here ----
         for i in active:
-            halo = self._halo_for_worker(worker_frames[i]) if windowed else {}
-            self._worker_task_qs[i].put(('step', halo))
+            blk = set(worker_frames[i])
+            share = [t for t in t_list if t in blk]
+            halo = self._halo_for_worker(share) if windowed else {}
+            self._worker_task_qs[i].put(('step', halo, share))
 
         main_g_inv, all_losses, _main_fr, all_frame_data = \
             self._compute_local_block(frame_lists[0], t_list, windowed)

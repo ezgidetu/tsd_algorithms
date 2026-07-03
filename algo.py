@@ -435,6 +435,7 @@ class TSDAlgorithm(MultiGPUMixin):
         self._optimizer.accumulate_grad(t, grads_invariant=[], grads_variant=grads_variant)
 
     def upstream_grads(self, x_t, t):
+        # TODO: pixelwise normalization for prograssive unbinning type of problems
         A_t = self._A[t]
         dev = self._A.device_for(t) if self.is_torch else None
         y_t = self._y[t].to(dev, non_blocking=True) if self.is_torch else self._y[t]
@@ -453,6 +454,7 @@ class TSDAlgorithm(MultiGPUMixin):
         return pred_t, grad_x_t
 
     def data_loss(self, pred_t, t):
+        # TODO: pixelwise normalization for prograssive unbinning type of problems
         dev = self._A.device_for(t) if self.is_torch else None
         y_t = self._y[t].to(dev, non_blocking=True) if self.is_torch else self._y[t]
 
@@ -553,6 +555,25 @@ class TSDAlgorithm(MultiGPUMixin):
                 else getattr(self._config, 'frame_sampling', 'random'))
 
         if mode == 'random':
+            n_dev = len(self._A._devices)
+            if n_dev > 1:
+                # Multi-GPU: stratified draw — B/n_dev iid frames within each
+                # GPU's round-robin block (the DistributedSampler analog), so
+                # every rank gets an equal share of the batch each step.  The
+                # B % n_dev leftover draws go to a random subset of ranks so no
+                # block is systematically favored (matters when B < n_dev).
+                rem = self.B % n_dev
+                extra = set((torch.randperm(n_dev)[:rem] if self.is_torch
+                             else np.random.permutation(n_dev)[:rem]).tolist())
+                picks = []
+                for w in range(n_dev):
+                    blk = [t for t in frames if t % n_dev == w]
+                    b = self.B // n_dev + (1 if w in extra else 0)
+                    if blk and b:
+                        idx = (torch.randint(0, len(blk), (b,)).tolist() if self.is_torch
+                               else np.random.randint(0, len(blk), size=b).tolist())
+                        picks.extend(blk[i] for i in idx)
+                return self._as_index_array(picks)
             if self.is_torch:
                 idx = torch.randint(0, len(frames), (self.B,), device=self.device)
                 return self._as_index_array(frames)[idx]

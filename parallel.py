@@ -98,7 +98,6 @@ def _mp_worker_fn(init_dict, task_q, result_q):
     from tomosipo_dynamic.DynamicOperator import dynamicoperator
 
     device_id   = init_dict['device_id']
-    my_frames   = init_dict['my_frames']
     A_kwargs    = init_dict['A_init_args']
     inv_numel   = init_dict['inv_numel']
     var_numel   = init_dict['var_numel']
@@ -129,11 +128,16 @@ def _mp_worker_fn(init_dict, task_q, result_q):
     config_worker.device      = dev
     config_worker.gpu_num     = device_id   # needed by TSDAlgorithm.__init__
     config_worker.istest      = False
-    config_worker.batch_size  = A_worker.num_bins   # global T, not local slice
+    config_worker.batch_size  = init_dict['batch_size']   # global B, not local slice
     config_worker.save_period = 10_000_000
 
     mod      = importlib.import_module(init_dict['algo_cls_module'])
     algo_cls = getattr(mod, init_dict['algo_cls_name'])
+    # Reproduce the entry-point seeding (tddip()/mirt()/dds() seed right before
+    # constructing the solver) so init-time randomness the param sync does not
+    # cover — e.g. TD-DIP's latent trajectory z — is identical on every rank.
+    if hasattr(config_worker, 'seed'):
+        torch.manual_seed(config_worker.seed)
     algo     = _instantiate_algo(algo_cls, A_worker, y_tensor, config_worker)
 
     # ------------------------------------------------------------------
@@ -175,22 +179,25 @@ def _mp_worker_fn(init_dict, task_q, result_q):
             break
 
         if isinstance(task, tuple) and task[0] == 'step':
-            halo = task[1]
+            # batch_frames = this rank's share of the sampled batch (may repeat
+            # a frame under with-replacement sampling; may be empty — the rank
+            # then contributes a zero θ-grad but still joins the all-reduce).
+            halo, batch_frames = task[1], task[2]
             algo._optimizer.zero_grad()
             frame_results_local = {}
             frame_losses = {}
             if algo.data_consistency_map_temporal_scope == 'windowed':
                 # Inject the boundary neighbor params main sent, then run the
-                # chunked windowed batch over this worker's block — its halo
+                # chunked windowed batch over this rank's share — its halo
                 # regenerates x_{t±1} locally from the injected (replicated θ).
                 for t_nb, phi_nb in halo.items():
                     algo._optimizer.time_variant_params[t_nb][0].copy_(phi_nb.to(dev))
                 state = algo.current_state()
-                frame_results_local = algo._windowed_batch(my_frames, state)
+                frame_results_local = algo._windowed_batch(batch_frames, state)
                 frame_losses = {t: algo._frame_result_loss(frame_results_local[t])
-                                for t in my_frames}
+                                for t in batch_frames}
             else:
-                for t in my_frames:
+                for t in batch_frames:
                     frame_result = algo.update_frame(t)
                     frame_results_local[t] = frame_result
                     frame_losses[t] = algo._frame_result_loss(frame_result)
@@ -202,7 +209,7 @@ def _mp_worker_fn(init_dict, task_q, result_q):
                 # DDS: per-frame CG step is local (no shared θ to reduce); advance
                 # this worker's h_t and send x_tilde so main assembles the full recon.
                 algo._optimizer.step()
-                for t in my_frames:
+                for t in frame_results_local:
                     x_tilde = algo._optimizer.time_variant_params[t][0].detach().cpu().clone()
                     eps = None
                     fr = frame_results_local.get(t)
@@ -214,10 +221,10 @@ def _mp_worker_fn(init_dict, task_q, result_q):
                     frame_data[t] = (x_tilde, eps)
                 algo.hidden_step(algo.current_state(), frame_results_local)
             else:
-                # Read this block's variant grads (to send to main for its full
-                # state), then all-reduce the θ-grad and step.
+                # Read the computed frames' variant grads (to send to main for
+                # its full state), then all-reduce the θ-grad and step.
                 if algo._optimizer.time_variant_grads:
-                    for t in my_frames:
+                    for t in frame_results_local:
                         g_var = algo._optimizer.time_variant_grads[t]
                         variant_grads[t] = (g_var[0].detach().cpu()
                                             if g_var and len(g_var) > 0 and g_var[0] is not None
@@ -368,7 +375,7 @@ class MultiGPUMixin:
             init_dict = {
                 'project_root':    proj_root,
                 'device_id':       dev_id,
-                'my_frames':       frame_lists[w],
+                'batch_size':      self.B,          # global B for grad normalization
                 'A_init_args':     A_kwargs,
                 'y_shm_name':      y_shm.name,
                 'y_shape':         y_shape,
@@ -466,7 +473,8 @@ class MultiGPUMixin:
         builds its own neighbours — no halo injection needed.  Returns
         (g_inv_flat | None, losses, frame_results, frame_data).
         """
-        frames = [t for t in frames if t in t_list]
+        block = set(frames)
+        frames = [t for t in t_list if t in block]   # this rank's share of the batch
         A_saved = self._A
         self._A = self._A_local
         try:
@@ -512,15 +520,18 @@ class MultiGPUMixin:
         worker_frames = meta['worker_frames']
         windowed = self.data_consistency_map_temporal_scope == 'windowed'
 
-        # Every rank must join the same all_reduce collective each step, and
-        # multi-GPU runs full batches (each rank computes its whole block), so
-        # all workers participate.  (Worker lists align with frame_lists[1:].)
+        # Every rank must join the same all_reduce collective each step, so all
+        # workers get a task; each computes only its share of the sampled batch
+        # (empty share → zero θ-grad contribution).  (Worker lists align with
+        # frame_lists[1:].)
         active = list(range(len(worker_frames)))
 
-        # ---- signal workers, then compute device-0's block here ----
+        # ---- ship each worker its share, then compute device-0's share here ----
         for i in active:
-            halo = self._halo_for_worker(worker_frames[i]) if windowed else {}
-            self._worker_task_qs[i].put(('step', halo))
+            blk = set(worker_frames[i])
+            share = [t for t in t_list if t in blk]
+            halo = self._halo_for_worker(share) if windowed else {}
+            self._worker_task_qs[i].put(('step', halo, share))
 
         main_g_inv, all_losses, _main_fr, all_frame_data = \
             self._compute_local_block(frame_lists[0], t_list, windowed)
