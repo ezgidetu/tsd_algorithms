@@ -68,11 +68,11 @@ class TDDIPAlgorithm(TSDAlgorithm):
 
         super().__init__(
             A, y, optimizer=optimizer, config=config,
-            image_space_prior=[p for p in (getattr(config, "spatial_prior", None),
-                                           getattr(config, "temporal_prior", None))
+            image_space_regularizer=[p for p in (getattr(config, "spatial_regularizer", None),
+                                           getattr(config, "temporal_regularizer", None))
                                if p is not None],
-            variant_prior=getattr(config, "variant_prior", None),
-            invariant_prior=getattr(config, "invariant_prior", None),
+            variant_regularizer=getattr(config, "variant_regularizer", None),
+            invariant_regularizer=getattr(config, "invariant_regularizer", None),
         )
 
     def prior_map(self, t, state=None, requires_grad=False):

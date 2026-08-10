@@ -1,9 +1,9 @@
+# Framework fields not shown here use their documented default — see ../../configs/README.md
+
 # Optimization
 lr_inv: 1.0e-5
 lr_var: 5.0e-5
 n_iter: 500
-is_batch_consistent_stepping: true
-
 
 # Modes
 istest: false

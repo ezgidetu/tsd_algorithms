@@ -109,10 +109,27 @@ class DDSAlgorithm(TSDAlgorithm):
         gamma   = float(getattr(config.sampling, "gamma", 1.0))
         cg_iter = int(getattr(config.sampling, "cg_iter", 5))
         x0_bufs = [torch.zeros(vol_shape) for _ in range(A.num_bins)]
+        # gamma_cg compensates TSDAlgorithm.upstream_grads's 2.0/(self.B * M_t)
+        # mean-loss normalization (a convention for gradient-descent optimizers,
+        # not CGOptimizer's proximal formula, which per its own docstring needs
+        # the RAW gradient A_t^T(A_t x_t - y_t)). DDS forces the full batch every
+        # step (requires_full_batch), so self.B == A.num_bins == T; M_t is the
+        # per-frame measurement count (y_t.numel()), uniform across frames for
+        # the standard rebin scheme. gamma_cg belongs ONLY on the rhs
+        # (CGOptimizer.gamma): it cancels B, M_t and the 2 exactly, leaving
+        # rhs = -gamma_user * A_t^T(A_t x_t - y_t), matching eq:dds in CLAUDE.tex.
+        # The matvec's own (I + lambda*A^T A) identity-vs-data weighting must use
+        # the RAW gamma_user, not gamma_cg -- gamma_cg is B*M_t times larger (a
+        # pure normalization artifact, unrelated to how much to trust the data),
+        # and using it there collapses CG's step size to ~1e-11, freezing the
+        # solve (confirmed empirically: residual unchanged after 20 iterations).
+        # Do not change this scaling without re-deriving both sides.
+        M_t = y[0].numel()
+        gamma_cg = gamma * A.num_bins * M_t
         optimizer = CGOptimizer(
             time_variant_params=[[buf] for buf in x0_bufs],
             matvec_fn=lambda t, x: x + gamma * self._A[t].T(self._A[t](x)),
-            gamma=gamma * A.num_bins,
+            gamma=gamma_cg,
             n_iter=cg_iter,
             clamp=(0.0, 1.0),
             device_fn=lambda t: self._A.device_for(t),

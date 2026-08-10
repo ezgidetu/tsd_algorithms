@@ -1,4 +1,5 @@
 # DDS — 2D slice-by-slice prior, linear diffusion schedule (AAPM 256px)
+# Framework fields not shown here use their documented default — see README.md
 
 seed: 0
 gpu_num: 0

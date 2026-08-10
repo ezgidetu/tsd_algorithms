@@ -59,16 +59,34 @@ def mirt_imwip(A, y, M, config_path, x_gt=None, solver=None):
 class MIRTImWIPAlgorithm(TSDAlgorithm):
     """MIRT with an external ImWIP-based motion model (pluggable warping)."""
 
-    def __init__(self, A, y, M_fn, config):              
+    def __init__(self, A, y, M_fn, config, motion_dof=("trans",), n_motion_params=None):
+        """
+        :param motion_dof: sequence passed as ``imwip.diff``'s ``to=`` argument
+            in downstream_grads, naming which degrees of freedom M_fn's motion
+            parameters actually are (e.g. ``("trans",)`` or ``("trans", "rot")``).
+            Defaults to translation-only, matching every M_fn shipped so far.
+        :param n_motion_params: parameters per frame that M_fn expects to
+            receive. Must match M_fn's own convention for motion_dof; the
+            default (None) falls back to one parameter per non-singleton
+            spatial axis, correct only for the translation-only default above.
+        """
         self.shape = tuple(A.domain_shape[1:])   # (nx, ny, nz)
         self.N = int(np.prod(self.shape))
         self.M_fn = M_fn
+        self.motion_dof = list(motion_dof)
+        # Cache of M_fn(motion_params): motion_params is constant across every
+        # frame's prior_map/downstream_grads call within a step (only
+        # optimizer.step() between steps changes it), so rebuilding the full
+        # T-frame operator stack on every one of those 2T calls is redundant.
+        self._M_cache = None
+        self._M_cache_key = None
 
         # Decide backend for internal vars *from y* before calling super
         is_torch_backend = isinstance(y, torch.Tensor)
 
-        # Number of motion parameters = number of axes with size > 1
-        n_motion_params = sum(s > 1 for s in self.shape)
+        if n_motion_params is None:
+            # Translation-only default: one parameter per non-singleton axis.
+            n_motion_params = sum(s > 1 for s in self.shape)
 
         if is_torch_backend:
             device = getattr(config, "device",
@@ -98,6 +116,20 @@ class MIRTImWIPAlgorithm(TSDAlgorithm):
             return t.detach().cpu().numpy()
         return np.asarray(t)
 
+    def _get_M(self):
+        """M_fn(motion_params), rebuilt only when motion_params has actually
+        changed since the last call (i.e. once per optimizer step, not once
+        per frame per call).  The cached key is always a copy: _to_numpy can
+        alias self.motion_params' own memory (np.asarray is a no-op on an
+        already-numpy array), so comparing against a live view would never
+        detect an in-place update from optimizer.step().
+        """
+        mp_np = self._to_numpy(self.motion_params)
+        if self._M_cache is None or not np.array_equal(mp_np, self._M_cache_key):
+            self._M_cache = self.M_fn(mp_np)
+            self._M_cache_key = mp_np.copy()
+        return self._M_cache
+
     def prior_map(self, t, state=None, requires_grad=False):
         """
         Evaluate the frame-wise prior map from current x and motion_params.
@@ -107,9 +139,7 @@ class MIRTImWIPAlgorithm(TSDAlgorithm):
             - np.ndarray if backend is numpy
         """
         del state, requires_grad
-        # imwip operators expect numpy; convert motion_params if needed
-        mp_np = self._to_numpy(self.motion_params)
-        M_cur = self.M_fn(mp_np)
+        M_cur = self._get_M()
         M_t = M_cur.ops[t]
 
         if self.is_torch:
@@ -121,8 +151,7 @@ class MIRTImWIPAlgorithm(TSDAlgorithm):
         return xt_flat.reshape(self.shape), None
 
     def downstream_grads(self, x_t, grad_x_t, t):
-        mp_np = self._to_numpy(self.motion_params)
-        M_cur = self.M_fn(mp_np)
+        M_cur = self._get_M()
         M_t   = M_cur.ops[t]
 
         if self.is_torch:
@@ -132,7 +161,7 @@ class MIRTImWIPAlgorithm(TSDAlgorithm):
             grad_x0_np = np.asarray(M_t.T @ gx_np, dtype=np.float32)
             grad_x0    = torch.from_numpy(grad_x0_np).to(self.device)
 
-            dMx_op     = imwip.diff(M_t, x_np, to=["trans"])[0]
+            dMx_op     = imwip.diff(M_t, x_np, to=self.motion_dof)[0]
             grad_p_np  = np.asarray(dMx_op.T @ gx_np, dtype=np.float32)
             grad_param = torch.from_numpy(grad_p_np).to(self.device)
 
@@ -141,7 +170,7 @@ class MIRTImWIPAlgorithm(TSDAlgorithm):
 
             grad_x0 = np.asarray(M_t.T @ gx, dtype=np.float32)
 
-            dMx_op    = imwip.diff(M_t, self.x, to=["trans"])[0]
+            dMx_op    = imwip.diff(M_t, self.x, to=self.motion_dof)[0]
             grad_param = np.asarray(dMx_op.T @ gx, dtype=np.float32)
 
         self._optimizer.accumulate_grad(t, [grad_x0], [grad_param])

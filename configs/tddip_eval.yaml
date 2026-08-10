@@ -1,5 +1,5 @@
+# Framework fields not shown here use their documented default — see README.md
 seed: 0
-gpu_num: 0
 
 # Model configuration
 model: "basicnet"
@@ -18,14 +18,10 @@ upsample_mode: "nearest"
 # Optimization
 lr: 0.001
 batch_size: 1
-n_iter: 5000         
-is_batched_mode: false # not implemented yet
+n_iter: 5000
 
 # Logging/checkpoints
 save_period: 1000
-ckpt_root: "./logs/"
-memo: ""
 
 # Modes
-noPLOT: false
 istest: true

@@ -1,5 +1,5 @@
+# Framework fields not shown here use their documented default — see README.md
 seed: 0
-gpu_num: 0
 
 # Model
 model: "basicnet3d"
@@ -19,14 +19,10 @@ target_shape: [100, 120, 120]
 
 # Optimization
 lr: 0.0001
-n_iter: 100
-is_batch_consistent_stepping: true
+n_iter: 500
 
 # Logging
 save_period: 10
-ckpt_root: "./logs/"
-memo: ""
 
 # Modes
-noPLOT: false
 istest: false

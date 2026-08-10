@@ -104,17 +104,17 @@ def _variant_param(algo, t, like=None):
 # ---------------------------------------------------------------------------
 
 
-class TSDPrior:
+class TSDRegularizer:
     """Marker root for all explicit regularizers."""
     pass
 
 
-class ImageSpacePrior(TSDPrior):
+class ImageSpaceRegularizer(TSDRegularizer):
     """R_X: acts on frame estimates x_t. Default returns zero."""
 
-    # Temporal scope of grad_x_t (Table 1, CLAUDE.tex).  The algorithm widens
-    # Γ's scope to this at init, so e.g. a temporal TV automatically makes
-    # the data-consistency map 'windowed'.
+    # Temporal scope of grad_x_t.  The algorithm widens Γ's scope to this at
+    # init, so e.g. a temporal TV term automatically makes the
+    # data-consistency map 'windowed'.
     temporal_scope = 'frame-wise'
 
     def grad_x_t(self, x_t, t, algo):
@@ -126,18 +126,33 @@ class ImageSpacePrior(TSDPrior):
         return 0.0
 
 
-class SpatialPrior(ImageSpacePrior):
+class SpatialRegularizer(ImageSpaceRegularizer):
     """R_x: frame-decomposable, acts independently on each x_t."""
     pass
 
 
-class TemporalPrior(ImageSpacePrior):
+class TemporalRegularizer(ImageSpaceRegularizer):
     """R_seq: couples neighboring frames x_t."""
     temporal_scope = 'windowed'
+    # How many neighbor frames on each side this term's stencil reads. The
+    # algorithm widens config.temporal_radius to the max declared by any
+    # attached coupling term, so the halo (single- and multi-GPU) is always
+    # at least this wide.
+    required_radius = 1
 
 
-class VariantParamPrior(TSDPrior):
-    """R_Phi: acts on time-variant parameters phi_t."""
+class VariantParamRegularizer(TSDRegularizer):
+    """R_Phi: acts on time-variant parameters phi_t.
+
+    Temporal scope of grad_phi_t, same convention as
+    ImageSpaceRegularizer.temporal_scope: a neighbor-coupled R_Phi term
+    (reading phi_{t-1}/phi_{t+1}) must declare 'windowed' so the algorithm
+    widens Gamma's scope and the multi-GPU engine ships fresh boundary
+    neighbors instead of assigning frames round-robin.
+    """
+
+    temporal_scope = 'frame-wise'
+    required_radius = 0
 
     def grad_phi_t(self, phi_t, t, algo):
         del phi_t, t, algo
@@ -148,7 +163,7 @@ class VariantParamPrior(TSDPrior):
         return 0.0
 
 
-class InvariantParamPrior(TSDPrior):
+class InvariantParamRegularizer(TSDRegularizer):
     """R_theta: acts on time-invariant parameters theta."""
 
     def grad_theta(self, theta, algo):
@@ -160,7 +175,7 @@ class InvariantParamPrior(TSDPrior):
         return 0.0
 
 
-ZeroPrior = ImageSpacePrior  # no-op R_X term
+ZeroRegularizer = ImageSpaceRegularizer  # no-op R_X term
 
 
 # ---------------------------------------------------------------------------
@@ -168,7 +183,7 @@ ZeroPrior = ImageSpacePrior  # no-op R_X term
 # ---------------------------------------------------------------------------
 
 
-class SmoothSpatialTV(SpatialPrior):
+class SmoothSpatialTV(SpatialRegularizer):
     """R_x(x_t) = lam * sum_axis h(D_axis x_t)."""
 
     def __init__(self, lam=1.0, eps=1e-3, axes="xyz"):
@@ -204,7 +219,7 @@ class SmoothSpatialTV(SpatialPrior):
         return self.lam * _to_float(value)
 
 
-class SmoothTemporalTV(TemporalPrior):
+class SmoothTemporalTV(TemporalRegularizer):
     """R_seq(x) = lam * sum_{t=1}^{T-1} h(x_t - x_{t-1})."""
 
     def __init__(self, lam=1.0, eps=1e-3):
@@ -244,39 +259,6 @@ class SmoothTemporalTV(TemporalPrior):
 # ---------------------------------------------------------------------------
 
 
-class SmoothTemporalPrior(VariantParamPrior):
-    """R_Phi(Phi) = lam * sum_{t=1}^{T-1} h(phi_t - phi_{t-1}).
-
-    This is a generic explicit temporal regularizer for any single
-    tensor-valued phi_t stored in ``optimizer.time_variant_params[t][0]``.
-    """
-
-    def __init__(self, lam=1.0, eps=1e-3):
-        self.lam = float(lam)
-        self.eps = float(eps)
-
-    def grad_phi_t(self, phi_t, t, algo):
-        if self.lam == 0.0:
-            return 0.0
-
-        grad = 0.0
-        phi_prev = _variant_param(algo, t - 1, like=phi_t)
-        if phi_prev is not None:
-            grad = grad + _smooth_norm_grad(phi_t - phi_prev, self.eps)
-
-        phi_next = _variant_param(algo, t + 1, like=phi_t)
-        if phi_next is not None:
-            grad = grad - _smooth_norm_grad(phi_next - phi_t, self.eps)
-
-        return self.lam * grad
-
-    def loss_phi_t(self, phi_t, t, algo):
-        phi_next = _variant_param(algo, t + 1, like=phi_t)
-        if phi_next is None:
-            return 0.0
-        return self.lam * _to_float(_smooth_norm(phi_next - phi_t, self.eps))
-
-
 def _second_diff(algo, k, like):
     """Central second difference phi_{k+1} - 2 phi_k + phi_{k-1}, or None when
     either neighbour of k is out of range."""
@@ -288,25 +270,55 @@ def _second_diff(algo, k, like):
     return phi_next - 2.0 * phi_k + phi_prev
 
 
-class SmoothCurvatureTemporalPrior(VariantParamPrior):
-    """Second-difference R_Phi(Phi) = lam * sum_t h(phi_{t+1} - 2 phi_t + phi_{t-1}).
+class VariantSmoothDiff(VariantParamRegularizer):
+    """R_Phi(Phi), a smoothed finite-difference penalty on a motion trajectory.
 
-    Penalizes the *curvature* (acceleration) of the motion trajectory rather
-    than its velocity, so a constant-velocity ramp is left unpenalized and only
-    jitter/curvature is smoothed.  This is the natural prior for a smooth
-    trajectory (linear sweep + gentle oscillation) that the first-difference
-    SmoothTemporalPrior would otherwise bias toward constant motion.
+    order=1 (default): first differences, R_Phi(Phi) = lam * sum_{t=1}^{T-1}
+    h(phi_t - phi_{t-1}), penalizing the trajectory's velocity.
+
+    order=2: central second differences, R_Phi(Phi) = lam * sum_t
+    h(phi_{t+1} - 2 phi_t + phi_{t-1}), penalizing its *curvature*
+    (acceleration) instead, so a constant-velocity ramp is left unpenalized
+    and only jitter/curvature is smoothed, the natural choice for a smooth
+    trajectory (linear sweep + gentle oscillation) that order=1 would
+    otherwise bias toward constant motion.
+
+    This is a generic explicit temporal regularizer for any single
+    tensor-valued phi_t stored in ``optimizer.time_variant_params[t][0]``.
+    required_radius equals order (grad_phi_t(t) reads phi_{t-order..t+order}),
+    so the algorithm auto-widens config.temporal_radius to match under
+    multi-GPU.
     """
 
-    def __init__(self, lam=1.0, eps=1e-3):
+    temporal_scope = 'windowed'
+
+    def __init__(self, lam=1.0, eps=1e-3, order=1):
+        if order not in (1, 2):
+            raise ValueError(f"VariantSmoothDiff only supports order 1 or 2, got {order!r}")
         self.lam = float(lam)
         self.eps = float(eps)
+        self.order = int(order)
+        self.required_radius = self.order
 
     def grad_phi_t(self, phi_t, t, algo):
         if self.lam == 0.0:
             return 0.0
-        # phi_t enters the curvature terms centered at t-1, t, t+1 with weights
-        # +1, -2, +1 (the D^T D stencil of the second-difference operator).
+
+        if self.order == 1:
+            grad = 0.0
+            phi_prev = _variant_param(algo, t - 1, like=phi_t)
+            if phi_prev is not None:
+                grad = grad + _smooth_norm_grad(phi_t - phi_prev, self.eps)
+
+            phi_next = _variant_param(algo, t + 1, like=phi_t)
+            if phi_next is not None:
+                grad = grad - _smooth_norm_grad(phi_next - phi_t, self.eps)
+
+            return self.lam * grad
+
+        # order == 2: phi_t enters the curvature terms centered at t-1, t,
+        # t+1 with weights +1, -2, +1 (the D^T D stencil of the
+        # second-difference operator).
         grad = 0.0
         d_prev = _second_diff(algo, t - 1, phi_t)
         if d_prev is not None:
@@ -320,13 +332,19 @@ class SmoothCurvatureTemporalPrior(VariantParamPrior):
         return self.lam * grad
 
     def loss_phi_t(self, phi_t, t, algo):
+        if self.order == 1:
+            phi_next = _variant_param(algo, t + 1, like=phi_t)
+            if phi_next is None:
+                return 0.0
+            return self.lam * _to_float(_smooth_norm(phi_next - phi_t, self.eps))
+
         d = _second_diff(algo, t, phi_t)
         if d is None:
             return 0.0
         return self.lam * _to_float(_smooth_norm(d, self.eps))
 
 
-class VariantL2Prior(VariantParamPrior):
+class VariantL2(VariantParamRegularizer):
     """R_Phi(phi_t) = 0.5 * lam * ||phi_t||_2^2, applied per frame."""
 
     def __init__(self, lam=1.0):
@@ -341,7 +359,7 @@ class VariantL2Prior(VariantParamPrior):
         return 0.5 * self.lam * _to_float((phi_t * phi_t).sum())
 
 
-class InvariantL2Prior(InvariantParamPrior):
+class InvariantL2(InvariantParamRegularizer):
     """R_theta(theta) = 0.5 * lam * ||theta||_2^2."""
 
     def __init__(self, lam=1.0):
@@ -357,16 +375,16 @@ class InvariantL2Prior(InvariantParamPrior):
 
 
 __all__ = [
-    "TSDPrior",
-    "ImageSpacePrior",
-    "ZeroPrior",
-    "SpatialPrior",
-    "TemporalPrior",
-    "VariantParamPrior",
-    "InvariantParamPrior",
+    "TSDRegularizer",
+    "ImageSpaceRegularizer",
+    "ZeroRegularizer",
+    "SpatialRegularizer",
+    "TemporalRegularizer",
+    "VariantParamRegularizer",
+    "InvariantParamRegularizer",
     "SmoothSpatialTV",
     "SmoothTemporalTV",
-    "SmoothTemporalPrior",
-    "VariantL2Prior",
-    "InvariantL2Prior",
+    "VariantSmoothDiff",
+    "VariantL2",
+    "InvariantL2",
 ]

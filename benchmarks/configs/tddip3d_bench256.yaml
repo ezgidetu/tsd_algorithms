@@ -1,3 +1,4 @@
+# Framework fields not shown here use their documented default — see ../../configs/README.md
 seed: 0
 
 # Model configuration
@@ -21,13 +22,9 @@ mixed_precision: false         # set true together with gradient_checkpointing t
 # Optimization
 lr: 0.0001
 n_iter: 5
-is_batch_consistent_stepping: true
 
 # Logging/checkpoints
 save_period: 10
-ckpt_root: "./logs/"
-memo: ""
 
 # Modes
-noPLOT: false
 istest: false

@@ -1,5 +1,5 @@
+# Framework fields not shown here use their documented default — see README.md
 seed: 0
-gpu_num: 0
 
 # Optimization
 lr_inv: 3.0e-5

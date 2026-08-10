@@ -18,8 +18,8 @@ class BenchMIRTAlgorithm(BenchTSDAlgorithm, MIRTAlgorithm):
 
     BenchTSDAlgorithm times _single_gpu_batch, _multi_gpu_batch, and hidden_step.
     BenchMIRTAlgorithm additionally records per-step motion-gradient statistics
-    (data / prior / total L2 and L∞ norms, variant-prior loss, temporal RMSE of
-    motion params) in motion_grad_history.
+    (data / regularizer / total L2 and L∞ norms, variant-regularizer loss,
+    temporal RMSE of motion params) in motion_grad_history.
     """
 
     def __init__(self, A, y, config):
@@ -31,24 +31,24 @@ class BenchMIRTAlgorithm(BenchTSDAlgorithm, MIRTAlgorithm):
 
     def _new_motion_grad_stats(self):
         return {"frames": 0,
-                "data_l2_sum": 0.0, "prior_l2_sum": 0.0, "total_l2_sum": 0.0,
-                "data_linf": 0.0,   "prior_linf": 0.0,   "total_linf": 0.0}
+                "data_l2_sum": 0.0, "reg_l2_sum": 0.0, "total_l2_sum": 0.0,
+                "data_linf": 0.0,   "reg_linf": 0.0,   "total_linf": 0.0}
 
-    def _record_motion_grad_stats(self, data_grad, prior_grad, total_grad):
+    def _record_motion_grad_stats(self, data_grad, reg_grad, total_grad):
         s = self._motion_grad_stats
         s["frames"] += 1
         s["data_l2_sum"]  += float(torch.linalg.vector_norm(data_grad).detach().cpu())
-        s["prior_l2_sum"] += float(torch.linalg.vector_norm(prior_grad).detach().cpu())
+        s["reg_l2_sum"]   += float(torch.linalg.vector_norm(reg_grad).detach().cpu())
         s["total_l2_sum"] += float(torch.linalg.vector_norm(total_grad).detach().cpu())
-        s["data_linf"]  = max(s["data_linf"],  float(data_grad.abs().max().detach().cpu()))
-        s["prior_linf"] = max(s["prior_linf"], float(prior_grad.abs().max().detach().cpu()))
+        s["data_linf"] = max(s["data_linf"], float(data_grad.abs().max().detach().cpu()))
+        s["reg_linf"]  = max(s["reg_linf"],  float(reg_grad.abs().max().detach().cpu()))
         s["total_linf"] = max(s["total_linf"], float(total_grad.abs().max().detach().cpu()))
 
-    def _variant_prior_loss(self):
-        if self.variant_prior is None:
+    def _variant_regularizer_loss(self):
+        if self.variant_regularizer is None:
             return 0.0
         return sum(
-            float(self.variant_prior.loss_phi_t(self.params[t], t, self))
+            float(self.variant_regularizer.loss_phi_t(self.params[t], t, self))
             for t in range(self.T)
         )
 
@@ -62,41 +62,41 @@ class BenchMIRTAlgorithm(BenchTSDAlgorithm, MIRTAlgorithm):
 
     def downstream_grads(self, x_t, grad_x_t, t):
         # Mirrors MIRTAlgorithm.downstream_grads, splitting the motion gradient
-        # into its data and R_Phi (variant prior) contributions for the stats.
+        # into its data and R_Phi (variant regularizer) contributions for the stats.
         dev = grad_x_t.device
         motion_t = self.params[t].to(dev)
         with torch.no_grad():
             grad_x0   = self._motion_op.adjoint(grad_x_t, motion_t)
             data_grad = self._motion_op.param_grad(grad_x_t, x_t).to(self.device)
-            if self.variant_prior is not None:
-                prior_grad = self.variant_prior.grad_phi_t(self.params[t], t, self)
-                prior_grad = torch.as_tensor(prior_grad, dtype=data_grad.dtype,
+            if self.variant_regularizer is not None:
+                reg_grad = self.variant_regularizer.grad_phi_t(self.params[t], t, self)
+                reg_grad = torch.as_tensor(reg_grad, dtype=data_grad.dtype,
                                              device=data_grad.device).expand_as(data_grad)
             else:
-                prior_grad = torch.zeros_like(data_grad)
-            total_grad = data_grad + prior_grad
-        self._record_motion_grad_stats(data_grad, prior_grad, total_grad)
+                reg_grad = torch.zeros_like(data_grad)
+            total_grad = data_grad + reg_grad
+        self._record_motion_grad_stats(data_grad, reg_grad, total_grad)
         self._optimizer.accumulate_grad(t, grads_invariant=[grad_x0], grads_variant=[total_grad])
 
     def hidden_step(self, state, frame_results):
         out = super().hidden_step(state, frame_results)
         s = self._motion_grad_stats
         frames = max(s["frames"], 1)
-        data_l2  = s["data_l2_sum"]  / frames
-        prior_l2 = s["prior_l2_sum"] / frames
+        data_l2 = s["data_l2_sum"] / frames
+        reg_l2  = s["reg_l2_sum"]  / frames
         total_l2 = s["total_l2_sum"] / frames
         self.motion_grad_history.append({
-            "iteration":          len(self.motion_grad_history) + 1,
-            "frames":             s["frames"],
-            "data_grad_l2_mean":  data_l2,
-            "prior_grad_l2_mean": prior_l2,
-            "total_grad_l2_mean": total_l2,
-            "prior_to_data_l2":   prior_l2 / max(data_l2, 1e-12),
-            "data_grad_linf":     s["data_linf"],
-            "prior_grad_linf":    s["prior_linf"],
-            "total_grad_linf":    s["total_linf"],
-            "variant_prior_loss": self._variant_prior_loss(),
-            "phi_temporal_rmse":  self._motion_temporal_rmse(),
+            "iteration":             len(self.motion_grad_history) + 1,
+            "frames":                s["frames"],
+            "data_grad_l2_mean":     data_l2,
+            "reg_grad_l2_mean":      reg_l2,
+            "total_grad_l2_mean":    total_l2,
+            "reg_to_data_l2":        reg_l2 / max(data_l2, 1e-12),
+            "data_grad_linf":        s["data_linf"],
+            "reg_grad_linf":         s["reg_linf"],
+            "total_grad_linf":       s["total_linf"],
+            "variant_regularizer_loss": self._variant_regularizer_loss(),
+            "phi_temporal_rmse":     self._motion_temporal_rmse(),
         })
         self._motion_grad_stats = self._new_motion_grad_stats()
         return out

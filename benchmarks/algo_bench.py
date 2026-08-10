@@ -240,7 +240,7 @@ class BenchTSDAlgorithm(TSDAlgorithm):
         timings = dict(solver._bench_timings)
     """
 
-    # MultiGPUMixin spawns whatever _worker_fn points at — here the
+    # MultiGPUEngine spawns whatever _worker_fn points at — here the
     # instrumented worker; no need to duplicate _setup_workers anymore.
     _worker_fn = staticmethod(_mp_worker_fn_bench)
 
@@ -304,7 +304,7 @@ class BenchTSDAlgorithm(TSDAlgorithm):
                     bt['downstream'].append(ed0.elapsed_time(ed1) / 1e3)
 
         self._last_frame_results = frame_results
-        self._apply_invariant_prior()
+        self._apply_invariant_regularizer()
         self._opt_vars = self._optimizer.step()
         losses = [self._frame_result_loss(q_t) for q_t in frame_results.values()]
         return sum(losses) / max(1, len(losses))
@@ -426,7 +426,7 @@ class BenchTSDAlgorithm(TSDAlgorithm):
                 )
 
         if self._has_inv:
-            self._apply_invariant_prior()
+            self._apply_invariant_regularizer()
             self._opt_vars = self._optimizer.step()
         _t_phase2 = _time.perf_counter()
 

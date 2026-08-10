@@ -3,6 +3,7 @@
 # benchmark_dds_multigpu.py overrides n_iter per warmup/timed step, but keeps
 # the model, diffusion, and sampling parameters here so benchmark settings are
 # isolated from demo configs.
+# Framework fields not shown here use their documented default — see ../../configs/README.md
 
 seed: 123
 gpu_num: 0

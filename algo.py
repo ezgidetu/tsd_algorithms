@@ -2,7 +2,7 @@ import numpy as np
 import torch
 
 from tomosipo_dynamic.DynamicData import dynamic_data, is_dynamic_data
-from tsd_algorithms.parallel import MultiGPUMixin
+from tsd_algorithms.parallel import MultiGPUEngine
 from tsd_algorithms.optim import TSDOptimizer, AdamOptimizer
 
 
@@ -12,29 +12,29 @@ from tsd_algorithms.optim import TSDOptimizer, AdamOptimizer
 # The three maps Ψ (prior_map), 
 # Γ (data_consistency_map = upstream_grads + downstream_grads)
 # and H (hidden_step), plus drivers.  All worker-process / gradient-exchange
-# machinery lives in parallel.py (MultiGPUMixin).
+# machinery lives in parallel.py (MultiGPUEngine).
 # ---------------------------------------------------------------------------
 
 # Temporal scopes, ordered: a map with 'global' scope is "more coupled"
 # than a 'windowed' one, which is more coupled than 'frame-wise'.
 TEMPORAL_SCOPE = {'frame-wise': 0, 'windowed': 1, 'global': 2}
 
-class TSDAlgorithm(MultiGPUMixin):
+class TSDAlgorithm(MultiGPUEngine):
 
     # Which frames does each map need? (its temporal scope)
     #   'frame-wise' — only frame t          → any subset of frames, fully parallel
-    #   'windowed'   — frame t and t±1       → contiguous chunks; runs on main GPU
+    #   'windowed'   — frame t and t±1       → contiguous chunks, runs on main GPU
     #                  (e.g. temporal TV)      for now (TODO: neighbor exchange)
     #   'global'     — the full sequence     → collected on one GPU, batch variants
     #                  (e.g. video prior)
-    # Subclasses override these, a temporal prior raises the Γ scope at init.
+    # Subclasses override these, a temporal regularizer raises the Γ scope at init.
     prior_map_temporal_scope            = 'frame-wise'
     data_consistency_map_temporal_scope = 'frame-wise'
     hidden_step_temporal_scope          = 'frame-wise'
 
     # A 'windowed' (neighbor-coupled) Γ is processed in contiguous chunks with a
-    # ±R halo, so only chunk+halo frames stay resident (CLAUDE.tex, Table 3 — the
-    # neighbor case is handled "in chunks", not by caching all T like 'global').
+    # ±R halo, so only chunk+halo frames stay resident (the neighbor case is
+    # handled in chunks, not by caching all T like 'global').
     # Both knobs are overridable via config.
     temporal_radius     = 1   # halo width R for the 'windowed' scope (TV: t±1)
     temporal_chunk_size = 2   # active frames processed per chunk
@@ -50,9 +50,9 @@ class TSDAlgorithm(MultiGPUMixin):
             A,
             y,
             *,
-            image_space_prior=None,
-            variant_prior=None,
-            invariant_prior=None,
+            image_space_regularizer=None,
+            variant_regularizer=None,
+            invariant_regularizer=None,
             data_loss=None,
             optimizer,
             config=None,
@@ -71,8 +71,7 @@ class TSDAlgorithm(MultiGPUMixin):
 
             if is_dynamic_data(self._y):
                 # Streaming y: frames are pulled on demand via self._y[t], so
-                # host residency stays O(active frames) instead of O(T).  No
-                # whole-stack pin_memory; per-frame H2D degrades to blocking.
+                # host residency stays O(active frames) instead of O(T). 
                 self.backend = ("torch" if isinstance(self._y[0], torch.Tensor)
                                 else "numpy")
             elif isinstance(self._y, torch.Tensor):
@@ -99,29 +98,47 @@ class TSDAlgorithm(MultiGPUMixin):
 
             # R_X of the regularized objective.  May be a single term or a sum
             # of terms (e.g. spatial TV + temporal TV), stored as a list
-            # either way; each term declares its own temporal_scope.
-            if image_space_prior is None:
-                image_space_prior = []
-            elif not isinstance(image_space_prior, (list, tuple)):
-                image_space_prior = [image_space_prior]
-            self.image_space_priors = list(image_space_prior)
-            self.variant_prior = variant_prior
-            self.invariant_prior = invariant_prior
+            # either way, each term declares its own temporal_scope.
+            if image_space_regularizer is None:
+                image_space_regularizer = []
+            elif not isinstance(image_space_regularizer, (list, tuple)):
+                image_space_regularizer = [image_space_regularizer]
+            self.image_space_regularizers = list(image_space_regularizer)
+            self.variant_regularizer = variant_regularizer
+            self.invariant_regularizer = invariant_regularizer
             self._data_loss_fn = data_loss
             self.loss_history = []
 
             self.sums_over_frames = len(self._optimizer.time_invariant_params) > 0
 
-            # An R_X term can widen Γ's temporal scope: temporal TV needs the
-            # neighbor frames, so Γ becomes the 'windowed' row of Table 1 even
-            # when the subclass itself is frame-decomposable.
-            for p in self.image_space_priors:
+            # An R_X or R_Phi term can widen Γ's temporal scope: temporal TV
+            # (R_X) needs neighbor x_t, a neighbor-coupled R_Phi needs
+            # neighbor phi_t — either way Γ becomes 'windowed' even when the
+            # subclass itself is frame-decomposable.
+            # Widening also switches the multi-GPU frame assignment from
+            # round-robin to contiguous blocks and enables the boundary-halo
+            # exchange (parallel.py:_halo_for_worker), without it, a
+            # neighbor-coupled variant_regularizer would silently read stale
+            # cross-GPU phi_t with no halo exchange at all.
+            coupling_regularizers = list(self.image_space_regularizers)
+            if self.variant_regularizer is not None:
+                coupling_regularizers.append(self.variant_regularizer)
+            required_radius = 0
+            for p in coupling_regularizers:
                 scope = getattr(p, 'temporal_scope', 'frame-wise')
                 if TEMPORAL_SCOPE[scope] > TEMPORAL_SCOPE[self.data_consistency_map_temporal_scope]:
                     self.data_consistency_map_temporal_scope = scope
-            
+                if scope != 'frame-wise':
+                    required_radius = max(required_radius, getattr(p, 'required_radius', 1))
+
             self._x_cache = {} # Stays empty unless Γ's scope is widened beyond 'frame-wise'.
             self.temporal_radius = getattr(self._config, 'temporal_radius', self.temporal_radius)
+            if required_radius > self.temporal_radius:
+                # A coupling term's stencil (e.g. VariantSmoothDiff's
+                # order=2, radius 2) is wider than the configured/default halo — widen
+                # rather than silently under-collecting neighbors at chunk and
+                # multi-GPU block boundaries.
+                self.temporal_radius = required_radius
             self.temporal_chunk_size = getattr(self._config, 'temporal_chunk_size', self.temporal_chunk_size)
 
             # Scheduling state: the active subsequence the solver currently
@@ -142,10 +159,10 @@ class TSDAlgorithm(MultiGPUMixin):
         """Evaluate the prior map Ψ^(k)(s^(k)).
 
         ONE method, called at the granularity its temporal scope declares:
-          'frame-wise'/'windowed' — called per frame with a single index t;
+          'frame-wise'/'windowed' — called per frame with a single index t,
                                     returns (x_t, aux_t).
           'global'                — called once with the active set (a list of
-                                    frame indices); returns {t: (x_t, aux_t)}.
+                                    frame indices), returns {t: (x_t, aux_t)}.
                                     (Single-frame reads for evaluation arrive
                                     as the one-element list [t].)
         aux_t carries auxiliary data for data_consistency_map (Tweedie eps,
@@ -267,7 +284,7 @@ class TSDAlgorithm(MultiGPUMixin):
         x_t, aux_t = self._prior_map_for_frame(t, requires_grad=True, state=state)
         frame_result = self.data_consistency_map(t, x_t, aux_t, state)
         # Cache x_t whenever Γ reaches beyond its own frame ('windowed'/'global'),
-        # regardless of which slot the widening prior sits in.
+        # regardless of which slot the widening regularizer sits in.
         if self.data_consistency_map_temporal_scope != 'frame-wise':
             self._x_cache[t] = x_t.detach() if isinstance(x_t, torch.Tensor) else x_t
         return frame_result
@@ -311,12 +328,12 @@ class TSDAlgorithm(MultiGPUMixin):
 
     # ---------- batch helpers ----------
 
-    def _apply_invariant_prior(self):
+    def _apply_invariant_regularizer(self):
         """Add R_theta gradient into the optimizer before step()."""
-        if self.invariant_prior is not None:
+        if self.invariant_regularizer is not None:
             p_inv = self._optimizer.time_invariant_params
             if p_inv:
-                g_theta = self.invariant_prior.grad_theta(p_inv[0], self)
+                g_theta = self.invariant_regularizer.grad_theta(p_inv[0], self)
                 self._optimizer.accumulate_grad(0, grads_invariant=[g_theta],
                                                 grads_variant=[])
 
@@ -357,7 +374,7 @@ class TSDAlgorithm(MultiGPUMixin):
             frame_results = {t: self.update_frame(t) for t in t_list}
 
         self._last_frame_results = frame_results
-        self._apply_invariant_prior()
+        self._apply_invariant_regularizer()
         self._opt_vars = self._optimizer.step()
 
         losses = [self._frame_result_loss(r) for r in frame_results.values()]
@@ -366,13 +383,13 @@ class TSDAlgorithm(MultiGPUMixin):
     def _windowed_batch(self, t_list, state):
         """Chunked Jacobi for the 'windowed' (neighbor) scope.
 
-        The active set is split into contiguous chunks of ``temporal_chunk_size``;
+        The active set is split into contiguous chunks of ``temporal_chunk_size``,
         each chunk generates its frames plus a ±``temporal_radius`` halo so every
         chunk frame sees both neighbours in ``_x_cache`` when Γ is applied.  The
         cache is dropped between chunks, bounding residency to (chunk + halo)
         volumes rather than all T.  x_t is regenerated from the (pre-step) state
         each chunk, so all frames couple to the same start-of-sweep neighbours
-        (Jacobi); the single optimiser step() runs in _single_gpu_batch after
+        (Jacobi), the single optimiser step() runs in _single_gpu_batch after
         every chunk's gradients have been accumulated.
         """
         R = self.temporal_radius
@@ -399,11 +416,12 @@ class TSDAlgorithm(MultiGPUMixin):
     def update_batch(self, t_indices):
         """Run one gradient-accumulation batch.
 
-        Frames go to the multi-GPU workers only when all three maps are
-        'frame-wise' (first row of Table 3, CLAUDE.tex).  'windowed' or
-        'global' anywhere collects the work on the main GPU instead, leaving
-        the other GPUs idle for those steps — exchanging neighbor frames
-        between GPUs (Table 3, rows 3–4) is a future protocol extension.
+        Frames go to the multi-GPU workers when every map is 'frame-wise'
+        (round-robin assignment, no inter-worker frame communication beyond
+        the shared-parameter gradient reduce) or 'windowed' (contiguous
+        per-GPU blocks plus a boundary-neighbor halo exchange).  'global'
+        anywhere still collects the work on the main GPU instead, leaving the
+        other GPUs idle for those steps.
         """
         t_list = [int(t) for t in (t_indices.tolist() if isinstance(t_indices, torch.Tensor) else t_indices)]
 
@@ -413,7 +431,7 @@ class TSDAlgorithm(MultiGPUMixin):
         # Multi-GPU covers frame-wise Γ (disjoint) and windowed Γ (contiguous
         # blocks + boundary halo exchange).  Global anywhere still collects on
         # the main GPU (single-GPU path) until step 3.
-        if (len(self._A._devices) > 1
+        if (len(self._A.devices) > 1
                 and 'global' not in scopes
                 and self.prior_map_temporal_scope == 'frame-wise'
                 and self.hidden_step_temporal_scope == 'frame-wise'):
@@ -427,34 +445,33 @@ class TSDAlgorithm(MultiGPUMixin):
 
     def downstream_grads(self, x_t, grad_x_t, t):
         grads_variant = [grad_x_t]
-        if self.variant_prior is not None and isinstance(self._optimizer, TSDOptimizer):
+        if self.variant_regularizer is not None and isinstance(self._optimizer, TSDOptimizer):
             p_t = self._optimizer.time_variant_params[t]
             if p_t:
-                g_phi = self.variant_prior.grad_phi_t(p_t[0], t, self)
+                g_phi = self.variant_regularizer.grad_phi_t(p_t[0], t, self)
                 grads_variant = [grad_x_t + g_phi]
         self._optimizer.accumulate_grad(t, grads_invariant=[], grads_variant=grads_variant)
 
     def upstream_grads(self, x_t, t):
-        # TODO: pixelwise normalization for prograssive unbinning type of problems
         A_t = self._A[t]
         dev = self._A.device_for(t) if self.is_torch else None
         y_t = self._y[t].to(dev, non_blocking=True) if self.is_torch else self._y[t]
+        M_t = y_t.numel() if self.is_torch else y_t.size
 
         with self.no_grad_ctx:
             pred_t   = A_t(x_t)
             residual = pred_t - y_t
             grad_data = A_t.T(residual)
-            grad_data *= (2.0 / self.B)
+            grad_data *= (2.0 / (self.B * M_t))
 
-            for prior in self.image_space_priors:
-                g_prior = prior.grad_x_t(x_t=x_t, t=t, algo=self)
-                if isinstance(g_prior, torch.Tensor) or g_prior != 0.0:
-                    grad_data.add_(g_prior)
+            for regularizer in self.image_space_regularizers:
+                g_reg = regularizer.grad_x_t(x_t=x_t, t=t, algo=self)
+                if isinstance(g_reg, torch.Tensor) or g_reg != 0.0:
+                    grad_data.add_(g_reg)
             grad_x_t = grad_data
         return pred_t, grad_x_t
 
     def data_loss(self, pred_t, t):
-        # TODO: pixelwise normalization for prograssive unbinning type of problems
         dev = self._A.device_for(t) if self.is_torch else None
         y_t = self._y[t].to(dev, non_blocking=True) if self.is_torch else self._y[t]
 
@@ -474,8 +491,8 @@ class TSDAlgorithm(MultiGPUMixin):
 
     def total_loss(self, pred_t, x_t, t):
         loss = self.data_loss(pred_t, t)
-        for prior in self.image_space_priors:
-            loss += float(prior.loss_x_t(x_t=x_t, t=t, algo=self))
+        for regularizer in self.image_space_regularizers:
+            loss += float(regularizer.loss_x_t(x_t=x_t, t=t, algo=self))
         return loss
 
     # ---------- drivers ----------
@@ -495,10 +512,11 @@ class TSDAlgorithm(MultiGPUMixin):
         config.max_active_frames bounds how many frames are in play at once —
         e.g. the clip length of a video diffusion prior when T exceeds what
         the model (or VRAM) can take jointly.  Only legal without a trainable
-        shared θ: independent chunks would diverge it (frozen θ is exactly the
-        fine case, Table 2).  Temporal coupling across chunks comes from
+        shared θ, since independent chunks would each pull it their own way,
+        a method with no time-invariant parameter at all (e.g. DDS) is always
+        safe to chunk this way.  Temporal coupling across chunks comes from
         shared stochasticity (deterministic per-step noise seeds), not from
-        communication; a windowed Γ term does not couple across boundaries.
+        communication, a windowed Γ term does not couple across boundaries.
         """
         n = getattr(self._config, 'max_active_frames', None)
         if n is None or int(n) >= self.T:
@@ -534,16 +552,16 @@ class TSDAlgorithm(MultiGPUMixin):
                 if self.is_torch else np.asarray(frames, dtype=np.int64))
 
     def _select_indices(self):
-        # Active set B^(k) within the active subsequence.  The temporal scopes
-        # (Table 1, CLAUDE.tex) constrain it; within that, config.frame_sampling
+        # Active set B^(k) within the active subsequence.  The three maps'
+        # temporal scopes constrain it, within that, config.frame_sampling
         # picks the regime:
         #   'random'   — B frames iid with replacement per iteration (SGD,
-        #                TD-DIP style; the frame-wise default)
+        #                TD-DIP style, the frame-wise default)
         #   'shuffled' — per-sweep permutation drained in chunks of B
         #                (SGD without replacement)
         #   'ordered'  — sequential contiguous chunks of B per sweep
         # 'global' anywhere (or diffusion's τ_k sync) forces the full ordered
-        # subsequence; 'windowed' forces 'ordered' (fresh neighbor cache).
+        # subsequence, 'windowed' forces 'ordered' (fresh neighbor cache).
         frames = self._active_frames
         scopes = (self.prior_map_temporal_scope,
                   self.data_consistency_map_temporal_scope,
@@ -555,7 +573,7 @@ class TSDAlgorithm(MultiGPUMixin):
                 else getattr(self._config, 'frame_sampling', 'random'))
 
         if mode == 'random':
-            n_dev = len(self._A._devices)
+            n_dev = len(self._A.devices)
             if n_dev > 1:
                 # Multi-GPU: stratified draw — B/n_dev iid frames within each
                 # GPU's round-robin block (the DistributedSampler analog), so
@@ -580,7 +598,7 @@ class TSDAlgorithm(MultiGPUMixin):
             idx = np.random.randint(0, len(frames), size=(self.B,))
             return np.asarray(frames, dtype=np.int64)[idx]
 
-        # sweep modes: drain the queue; refill = a new epoch
+        # sweep modes: drain the queue, refill = a new epoch
         if not self._sweep_queue:
             order = list(frames)
             if mode == 'shuffled':
@@ -599,7 +617,7 @@ class TSDAlgorithm(MultiGPUMixin):
         self._optimizer.zero_grad()
         avg_loss = float(self.update_batch(t_idx))
 
-        # hidden_step: advance h_t (DDIM for diffusion; no-op for others).
+        # hidden_step: advance h_t (DDIM for diffusion, no-op for others).
         # update_batch has already called optimizer.step() for the parameter update.
         self.hidden_step(self.current_state(), self._last_frame_results)
 

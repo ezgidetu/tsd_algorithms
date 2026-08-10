@@ -123,7 +123,7 @@ class AdamOptimizer(TSDOptimizer):
     """Wraps a torch.optim.Optimizer (typically Adam) as a TSDOptimizer.
 
     Gradient accumulation from backward() goes into p.grad automatically.
-    accumulate_grad() handles any additional terms (e.g. R_theta prior gradients)
+    accumulate_grad() handles any additional terms (e.g. R_theta regularizer gradients)
     that don't come from autograd.
     """
 
@@ -148,6 +148,18 @@ class AdamOptimizer(TSDOptimizer):
     def accumulate_grad(self, t, grads_invariant, grads_variant):
         # Autograd accumulates p.grad from backward(). Additional gradient
         # terms (e.g. R_theta) are added directly to p.grad here.
+        # time_variant_params is always [] (see __init__), so there is nowhere
+        # to put a per-frame gradient — fail loudly instead of silently
+        # dropping it (e.g. a plain identity prior_map + AdamOptimizer combo
+        # would otherwise never update phi_t).
+        if any(g is not None for g in grads_variant):
+            raise NotImplementedError(
+                f"AdamOptimizer has no time-variant parameters and cannot "
+                f"apply the per-frame gradient produced for frame {t}. Use "
+                "GDOptimizer (or another TSDOptimizer with time-variant "
+                "support) for algorithms/regularizers that update per-frame "
+                "parameters."
+            )
         for p, g in zip(self.time_invariant_params, grads_invariant):
             if g is None:
                 continue
@@ -194,15 +206,19 @@ class CGOptimizer(TSDOptimizer):
                 x0 = target
                 if self.device_fn is not None:
                     dev = self.device_fn(t)
-                    x0  = x0.to(dev, non_blocking=True)
-                    g_t = g_t.to(dev, non_blocking=True)
+                    # Blocking on purpose: target/x0_bufs are plain (non-pinned)
+                    # CPU tensors, so non_blocking=True here is unsafe -- the
+                    # transfer can still be in flight when the next frame's GPU
+                    # work reuses the same memory, silently corrupting phi_t.
+                    x0  = x0.to(dev)
+                    g_t = g_t.to(dev)
                 rhs    = -(self.gamma / 2.0) * g_t
                 matvec = lambda x, t=t: self.matvec_fn(t, x)
                 delta  = self._cg(matvec, rhs)
                 x_new  = x0 + delta
                 if self.clamp is not None:
                     x_new = x_new.clamp(*self.clamp)
-                target.copy_(x_new.to(target.device, non_blocking=True))
+                target.copy_(x_new.to(target.device))
 
         return self.time_invariant_params, self.time_variant_params
 

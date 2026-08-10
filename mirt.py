@@ -151,11 +151,11 @@ class MIRTAlgorithm(TSDAlgorithm):
 
         super().__init__(
             A, y, optimizer=optimizer, config=config,
-            image_space_prior=[p for p in (getattr(config, "spatial_prior", None),
-                                           getattr(config, "temporal_prior", None))
+            image_space_regularizer=[p for p in (getattr(config, "spatial_regularizer", None),
+                                           getattr(config, "temporal_regularizer", None))
                                if p is not None],
-            variant_prior=getattr(config, "variant_prior", None),
-            invariant_prior=getattr(config, "invariant_prior", None),
+            variant_regularizer=getattr(config, "variant_regularizer", None),
+            invariant_regularizer=getattr(config, "invariant_regularizer", None),
         )
 
     # ---------- backbone overrides ----------
@@ -174,8 +174,8 @@ class MIRTAlgorithm(TSDAlgorithm):
         with torch.no_grad():
             grad_x0 = self._motion_op.adjoint(grad_x_t, motion_t)
             grad_p  = self._motion_op.param_grad(grad_x_t, x_t).to(self.device)
-            if self.variant_prior is not None:
-                grad_p = grad_p + self.variant_prior.grad_phi_t(self.params[t], t, self)
+            if self.variant_regularizer is not None:
+                grad_p = grad_p + self.variant_regularizer.grad_phi_t(self.params[t], t, self)
         self._optimizer.accumulate_grad(t, grads_invariant=[grad_x0], grads_variant=[grad_p])
 
     def get_opt_vars(self):

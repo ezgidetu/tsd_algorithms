@@ -5,7 +5,9 @@ lives here. Shared/time-invariant params θ get a copy
 on every GPU; everything attached to a frame index (per-frame params φ_t,
 hidden states h_t, projectors, measurements) lives only on the GPU that
 owns that frame.  The only per-iteration communication is the reduce of
-the shared-parameter gradient — a sum over frames (Table 1, Q2).
+the shared-parameter gradient, a sum over frames.
+
+TODO: fully vibe-coded. Need to be checked.
 """
 
 from multiprocessing.shared_memory import SharedMemory
@@ -78,6 +80,10 @@ def _instantiate_algo(algo_cls, A_worker, y_tensor, config_worker):
 def _mp_worker_fn(init_dict, task_q, result_q):
     """
     Persistent worker — one per GPU.
+
+    Mirrors MultiGPUEngine._compute_local_block below, which runs the same
+    per-step protocol for device 0 in the main process (CLAUDE.md, "production
+    ↔ bench mirroring"). Keep both in sync.
 
     SHM layout (one-time init only)
     ----------
@@ -240,15 +246,15 @@ def _mp_worker_fn(init_dict, task_q, result_q):
 
 
 # ---------------------------------------------------------------------------
-# MultiGPUMixin — worker management + two-phase gradient exchange
+# MultiGPUEngine — worker management + two-phase gradient exchange
 # ---------------------------------------------------------------------------
 
-class MultiGPUMixin:
+class MultiGPUEngine:
     """Frame-parallel execution over GPUs for TSDAlgorithm.
 
-    Only used when every map has 'frame-wise' temporal scope (Table 1);
-    the dispatch decision itself lives in TSDAlgorithm.update_batch.
-    Workers spawn lazily on the first multi-GPU batch.
+    Used when every map is 'frame-wise' or 'windowed' (never 'global'); the
+    dispatch decision itself lives in TSDAlgorithm.update_batch.  Workers
+    spawn lazily on the first multi-GPU batch.
     """
 
     # Spawn target — bench subclasses point this at their instrumented worker.
@@ -262,7 +268,8 @@ class MultiGPUMixin:
 
         Frame-wise everywhere: round-robin (best load balance over stochastic
         subsets).  Any map windowed/global: contiguous blocks, so temporal
-        coupling is local except at the two block edges (Table 3 neighbor case).
+        coupling is local except at the two block edges, handled by the
+        boundary halo exchange (_halo_for_worker).
         """
         coupled = (self.prior_map_temporal_scope != 'frame-wise'
                    or self.data_consistency_map_temporal_scope != 'frame-wise'
@@ -281,7 +288,7 @@ class MultiGPUMixin:
         """Spawn one worker per GPU except device 0, which the main process runs."""
         ctx = _mp.get_context('spawn')
 
-        n_gpus    = len(self._A._devices)
+        n_gpus    = len(self._A.devices)
         T         = self._A.num_bins
 
         inv_flat  = self.get_time_invariant_params_flat()
@@ -333,7 +340,7 @@ class MultiGPUMixin:
         config_dict = self._build_config_dict()
 
         frame_lists = self._assign_frames(T, n_gpus)
-        devices     = list(self._A._devices)
+        devices     = self._A.devices
 
         algo_cls  = type(self)
         A_kwargs  = self._A.get_init_args()
@@ -406,7 +413,7 @@ class MultiGPUMixin:
         if self._use_nccl:
             os.environ['MASTER_ADDR'] = master_addr
             os.environ['MASTER_PORT'] = str(master_port)
-            torch.cuda.set_device(self._A._devices[0])
+            torch.cuda.set_device(devices[0])
             dist.init_process_group('nccl', rank=0, world_size=n_gpus)
 
     def _build_config_dict(self):
@@ -453,14 +460,18 @@ class MultiGPUMixin:
     def _halo_for_worker(self, frames):
         """Boundary-neighbor variant params for a contiguous block, read from
         main's current (post-last-step) state — the Jacobi neighbors at step
-        start.  Workers regenerate x_{t±1} from these + replicated θ.
+        start.  Workers regenerate x_{t±R} from these + replicated θ, where R
+        is self.temporal_radius (widened at init to the widest required_radius
+        among attached coupling regularizers, e.g. 2 for a curvature R_Phi term).
         """
         # No per-frame variant params (e.g. TDDIP: neighbours are regenerable
         # from deterministic z + the all-reduced θ) → nothing to exchange.
         if not frames or not self._optimizer.time_variant_params:
             return {}
+        R = self.temporal_radius
+        neighbors = list(range(frames[0] - R, frames[0])) + list(range(frames[-1] + 1, frames[-1] + 1 + R))
         halo = {}
-        for t_nb in (frames[0] - 1, frames[-1] + 1):
+        for t_nb in neighbors:
             if 0 <= t_nb < self.T:
                 halo[t_nb] = self._optimizer.time_variant_params[t_nb][0].detach().cpu()
         return halo
@@ -468,10 +479,11 @@ class MultiGPUMixin:
     def _compute_local_block(self, frames, t_list, windowed):
         """Run device-0's frame block in the main process (it is worker 0).
 
-        Mirrors the worker Phase-1 compute, on a single-device operator so all
-        FP/BP stay on device 0.  Main already holds every variant param, so it
-        builds its own neighbours — no halo injection needed.  Returns
-        (g_inv_flat | None, losses, frame_results, frame_data).
+        Mirrors _mp_worker_fn's Phase-1 compute above (CLAUDE.md, "production
+        ↔ bench mirroring" — keep both in sync), on a single-device operator
+        so all FP/BP stay on device 0.  Main already holds every variant
+        param, so it builds its own neighbours — no halo injection needed.
+        Returns (g_inv_flat | None, losses, frame_results, frame_data).
         """
         block = set(frames)
         frames = [t for t in t_list if t in block]   # this rank's share of the batch
@@ -571,7 +583,7 @@ class MultiGPUMixin:
 
         # ---- main steps (θ all-reduced + all φ); no-inv already stepped ----
         if self._has_inv:
-            self._apply_invariant_prior()
+            self._apply_invariant_regularizer()
             self._opt_vars = self._optimizer.step()
 
         return float(np.mean([all_losses[t] for t in t_list]))
