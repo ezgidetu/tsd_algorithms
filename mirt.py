@@ -168,14 +168,15 @@ class MIRTAlgorithm(TSDAlgorithm):
         with torch.no_grad():
             return self._motion_op.forward(x, motion_t), None
 
-    def downstream_grads(self, x_t, grad_x_t, t):
+    def downstream_grads(self, x_t, grad_x_t, t, scale=None):
+        scale = self._regularizer_scale() if scale is None else scale
         dev = grad_x_t.device
         motion_t = self.params[t].to(dev)
         with torch.no_grad():
             grad_x0 = self._motion_op.adjoint(grad_x_t, motion_t)
             grad_p  = self._motion_op.param_grad(grad_x_t, x_t).to(self.device)
             if self.variant_regularizer is not None:
-                grad_p = grad_p + self.variant_regularizer.grad_phi_t(self.params[t], t, self)
+                grad_p = grad_p + self.variant_regularizer.grad_phi_t(self.params[t], t, self) * scale
         self._optimizer.accumulate_grad(t, grads_invariant=[grad_x0], grads_variant=[grad_p])
 
     def get_opt_vars(self):

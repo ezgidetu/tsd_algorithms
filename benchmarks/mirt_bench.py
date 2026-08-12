@@ -60,16 +60,17 @@ class BenchMIRTAlgorithm(BenchTSDAlgorithm, MIRTAlgorithm):
 
     # ---------- backbone overrides ----------
 
-    def downstream_grads(self, x_t, grad_x_t, t):
+    def downstream_grads(self, x_t, grad_x_t, t, scale=None):
         # Mirrors MIRTAlgorithm.downstream_grads, splitting the motion gradient
         # into its data and R_Phi (variant regularizer) contributions for the stats.
+        scale = self._regularizer_scale() if scale is None else scale
         dev = grad_x_t.device
         motion_t = self.params[t].to(dev)
         with torch.no_grad():
             grad_x0   = self._motion_op.adjoint(grad_x_t, motion_t)
             data_grad = self._motion_op.param_grad(grad_x_t, x_t).to(self.device)
             if self.variant_regularizer is not None:
-                reg_grad = self.variant_regularizer.grad_phi_t(self.params[t], t, self)
+                reg_grad = self.variant_regularizer.grad_phi_t(self.params[t], t, self) * scale
                 reg_grad = torch.as_tensor(reg_grad, dtype=data_grad.dtype,
                                              device=data_grad.device).expand_as(data_grad)
             else:

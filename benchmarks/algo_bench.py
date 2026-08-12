@@ -39,92 +39,15 @@ def _mp_worker_fn_bench(init_dict, task_q, result_q):
     'data_consistency_map': [...]} of per-frame seconds, or None when
     _bench_enabled is False on the algo object.
     """
-    import sys
-    sys.path.insert(0, init_dict['project_root'])
-
     import time as _time
-    import importlib
     import torch
-    import numpy as np
-    from multiprocessing.shared_memory import SharedMemory
-    from types import SimpleNamespace
-    from tomosipo_dynamic.DynamicOperator import dynamicoperator
-    from tsd_algorithms.parallel import _instantiate_algo
-
-    device_id   = init_dict['device_id']
-    A_kwargs    = init_dict['A_init_args']
-    inv_numel   = init_dict['inv_numel']
-    var_numel   = init_dict['var_numel']
-    h_numel     = init_dict['h_numel']
-    y_shape     = tuple(init_dict['y_shape'])
-    no_inv      = (inv_numel == 0)          # True for DDS / CG-based algorithms
-
-    # --- attach to one-time init shared memory ---
-    y_shm   = SharedMemory(name=init_dict['y_shm_name'])
-    inv_shm = SharedMemory(name=init_dict['inv_shm_name'])
-    var_shm = SharedMemory(name=init_dict['var_shm_name'])
-    h_shm   = SharedMemory(name=init_dict['h_shm_name'])
-
-    y_arr   = np.ndarray(y_shape,              dtype=np.float32, buffer=y_shm.buf)
-    inv_arr = np.ndarray((inv_numel,),         dtype=np.float32, buffer=inv_shm.buf)
-    var_arr = np.ndarray((max(var_numel, 1),), dtype=np.float32, buffer=var_shm.buf)
-    h_arr   = np.ndarray((max(h_numel, 1),),   dtype=np.float32, buffer=h_shm.buf)
-
-    # --- reconstruct operator and algorithm on this GPU ---
-    dev = torch.device(f'cuda:{device_id}')
-    torch.cuda.set_device(device_id)   # bind this rank's default device (NCCL uses it)
-    A_worker = dynamicoperator(**A_kwargs, devices=[device_id])
-
-    y_np = np.array(y_arr, dtype=np.float32)
-    y_tensor = torch.from_numpy(y_np).pin_memory()
-
-    config_worker = SimpleNamespace(**init_dict['config_dict'])
-    config_worker.device      = dev
-    config_worker.gpu_num     = device_id   # needed by TSDAlgorithm.__init__
-    config_worker.istest      = False
-    config_worker.batch_size  = init_dict['batch_size']   # global B, not local slice
-    config_worker.save_period = 10_000_000
-
-    mod      = importlib.import_module(init_dict['algo_cls_module'])
-    algo_cls = getattr(mod, init_dict['algo_cls_name'])
-    # Reproduce the entry-point seeding (tddip()/mirt()/dds() seed right before
-    # constructing the solver) so init-time randomness the param sync does not
-    # cover — e.g. TD-DIP's latent trajectory z — is identical on every rank.
-    if hasattr(config_worker, 'seed'):
-        torch.manual_seed(config_worker.seed)
-    algo     = _instantiate_algo(algo_cls, A_worker, y_tensor, config_worker)
-
-    # ------------------------------------------------------------------
-    # One-time init: sync invariant params and variant tensors from SHM → GPU.
-    # ------------------------------------------------------------------
-    inv_cpu = torch.from_numpy(np.array(inv_arr, dtype=np.float32))
-    algo.set_time_invariant_params_flat(inv_cpu.to(dev))
-    torch.cuda.synchronize(dev)
-
-    if var_numel > 0:
-        var_cpu = torch.from_numpy(np.array(var_arr[:var_numel], dtype=np.float32))
-        algo.set_time_variant_params_flat(var_cpu)
-        torch.cuda.synchronize(dev)
-
-    # Sync initial hidden state h_t (e.g. DDS noisy states) once; thereafter the
-    # worker advances its own frames' h_t locally via hidden_step.
-    if h_numel > 0:
-        h_cpu = torch.from_numpy(np.array(h_arr[:h_numel], dtype=np.float32))
-        algo.set_hidden_state_flat(h_cpu)
-
-    # Release SHM handles (init data fully consumed; main owns/unlinks them)
-    for shm in (y_shm, inv_shm, var_shm, h_shm):
-        shm.close()
-
-    # Join the NCCL process group for θ-grad all-reduce (has-θ, N>1).
-    import os
     import torch.distributed as dist
-    use_nccl = (not no_inv) and init_dict.get('world_size', 1) > 1
-    if use_nccl:
-        os.environ['MASTER_ADDR'] = init_dict['master_addr']
-        os.environ['MASTER_PORT'] = str(init_dict['master_port'])
-        dist.init_process_group('nccl', rank=init_dict['rank'],
-                                world_size=init_dict['world_size'])
+    from tsd_algorithms.parallel import _frame_data, _variant_grads, _worker_boot
+
+    # Operator/algorithm reconstruction, SHM param sync and NCCL rendezvous are
+    # identical to the production worker — shared outright so they cannot drift.
+    algo, dev, no_inv, use_nccl = _worker_boot(init_dict)
+    device_id = init_dict['device_id']
 
     # ------------------------------------------------------------------
     # Main loop — one 'step' task per iteration
@@ -179,28 +102,17 @@ def _mp_worker_fn_bench(init_dict, task_q, result_q):
             variant_grads = {}
             if no_inv:
                 algo._optimizer.step()
-                for t in frame_results_local:
-                    x_tilde = algo._optimizer.time_variant_params[t][0].detach().cpu().clone()
-                    eps = None
-                    fr = frame_results_local.get(t)
-                    if isinstance(fr, dict):
-                        eps_t = fr.get("eps")
-                        if eps_t is not None:
-                            eps = (eps_t.detach().cpu().clone()
-                                   if isinstance(eps_t, torch.Tensor) else eps_t)
-                    frame_data[t] = (x_tilde, eps)
+                frame_data = _frame_data(algo._optimizer, frame_results_local)
                 algo.hidden_step(algo.current_state(), frame_results_local)
             else:
-                if algo._optimizer.time_variant_grads:
-                    for t in frame_results_local:
-                        g_var = algo._optimizer.time_variant_grads[t]
-                        variant_grads[t] = (g_var[0].detach().cpu()
-                                            if g_var and len(g_var) > 0 and g_var[0] is not None
-                                            else None)
+                variant_grads = _variant_grads(algo._optimizer, frame_results_local)
                 gflat = algo.get_time_invariant_grad_flat()
                 if use_nccl:
                     dist.all_reduce(gflat, op=dist.ReduceOp.SUM)
                 algo.set_time_invariant_grad_flat(gflat)
+                # Mirrors _mp_worker_fn: every rank adds R_theta locally to the
+                # all-reduced gradient, else main's theta drifts from the workers'.
+                algo._apply_invariant_regularizer()
                 algo._optimizer.step()
                 torch.cuda.synchronize(dev)
 
@@ -408,22 +320,7 @@ class BenchTSDAlgorithm(TSDAlgorithm):
                     for key, vals in sub_phase_times.items():
                         bt[key].extend(vals)
 
-        if self._optimizer.time_variant_grads and not all_frame_data:
-            for t, g_cpu in all_vgrads.items():
-                if g_cpu is not None:
-                    self._optimizer.time_variant_grads[t] = [g_cpu.to(self.device)]
-
-        self._last_frame_results = {t: {"loss": all_losses[t]} for t in t_list}
-        for t, (x_tilde_cpu, eps_cpu) in all_frame_data.items():
-            self._optimizer.time_variant_params[t][0].copy_(
-                x_tilde_cpu.to(self._optimizer.time_variant_params[t][0].device,
-                               non_blocking=True)
-            )
-            if t in self._last_frame_results:
-                self._last_frame_results[t]["eps"] = (
-                    eps_cpu.to(self.device, non_blocking=True)
-                    if isinstance(eps_cpu, torch.Tensor) else eps_cpu
-                )
+        self._fold_worker_results(t_list, all_vgrads, all_losses, all_frame_data)
 
         if self._has_inv:
             self._apply_invariant_regularizer()

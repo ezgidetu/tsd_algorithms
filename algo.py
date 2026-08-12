@@ -149,6 +149,9 @@ class TSDAlgorithm(MultiGPUEngine):
             self._sweep_queue = []
             self.epoch = 0
 
+            # Set by upstream_grads each frame; the regularizer terms reuse it.
+            self._grad_scale_last = None
+
     # ---------- subclass interface ----------
 
     def current_state(self):
@@ -328,13 +331,14 @@ class TSDAlgorithm(MultiGPUEngine):
 
     # ---------- batch helpers ----------
 
-    def _apply_invariant_regularizer(self):
+    def _apply_invariant_regularizer(self, scale=None):
         """Add R_theta gradient into the optimizer before step()."""
+        scale = self._regularizer_scale() if scale is None else scale
         if self.invariant_regularizer is not None:
             p_inv = self._optimizer.time_invariant_params
             if p_inv:
                 g_theta = self.invariant_regularizer.grad_theta(p_inv[0], self)
-                self._optimizer.accumulate_grad(0, grads_invariant=[g_theta],
+                self._optimizer.accumulate_grad(0, grads_invariant=[g_theta * scale],
                                                 grads_variant=[])
 
     def _single_gpu_batch(self, t_list):
@@ -443,31 +447,63 @@ class TSDAlgorithm(MultiGPUEngine):
 
     # ---------- downstream gradient ----------
 
-    def downstream_grads(self, x_t, grad_x_t, t):
+    def downstream_grads(self, x_t, grad_x_t, t, scale=None):
+        scale = self._regularizer_scale() if scale is None else scale
         grads_variant = [grad_x_t]
         if self.variant_regularizer is not None and isinstance(self._optimizer, TSDOptimizer):
             p_t = self._optimizer.time_variant_params[t]
             if p_t:
                 g_phi = self.variant_regularizer.grad_phi_t(p_t[0], t, self)
-                grads_variant = [grad_x_t + g_phi]
+                grads_variant = [grad_x_t + g_phi * scale]
         self._optimizer.accumulate_grad(t, grads_invariant=[], grads_variant=grads_variant)
 
-    def upstream_grads(self, x_t, t):
+    def grad_scale(self, M_t):
+        """Factor applied to every gradient term, data and regularizer alike.
+
+        2/(B*M_t) turns the data term into data_loss = mean((Ax-y)^2).  The
+        regularizer gradients carry the same factor, so the weights of
+        Eq. objective_reg keep their meaning relative to the data term
+        whatever the geometry.  Override (or pass an explicit ``scale``) when
+        M_t must not set the balance, e.g. progressive unbinning, where M_t
+        halves at every split while the regularizer weight should not move.
+        """
+        return 2.0 / (self.B * M_t)
+
+    def _regularizer_scale(self):
+        """Scale for the parameter-space regularizer terms.
+
+        Normally the factor upstream_grads just used.  Under multi-GPU a rank
+        whose share of the batch is empty never calls upstream_grads, yet must
+        still apply the same R_theta as every other rank or theta desyncs, so
+        fall back to the factor implied by this rank's own y.
+        """
+        if self._grad_scale_last is None:
+            y0 = self._y[self._active_frames[0]]
+            self._grad_scale_last = self.grad_scale(
+                y0.numel() if self.is_torch else y0.size)
+        return self._grad_scale_last
+
+    def upstream_grads(self, x_t, t, scale=None):
         A_t = self._A[t]
         dev = self._A.device_for(t) if self.is_torch else None
         y_t = self._y[t].to(dev, non_blocking=True) if self.is_torch else self._y[t]
         M_t = y_t.numel() if self.is_torch else y_t.size
 
+        scale = self.grad_scale(M_t) if scale is None else scale
+        # downstream_grads/_apply_invariant_regularizer reuse this rather than
+        # re-fetching y_t (a per-frame pull under DynamicData).
+        self._grad_scale_last = scale
+
         with self.no_grad_ctx:
             pred_t   = A_t(x_t)
             residual = pred_t - y_t
             grad_data = A_t.T(residual)
-            grad_data *= (2.0 / (self.B * M_t))
+            grad_data *= scale
 
             for regularizer in self.image_space_regularizers:
                 g_reg = regularizer.grad_x_t(x_t=x_t, t=t, algo=self)
                 if isinstance(g_reg, torch.Tensor) or g_reg != 0.0:
-                    grad_data.add_(g_reg)
+                    grad_data.add_(g_reg * scale)
             grad_x_t = grad_data
         return pred_t, grad_x_t
 

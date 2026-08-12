@@ -26,7 +26,7 @@ A = tsd.dynamicoperator(tsvg, sg, devices=[0])
 recon, opt_vars, solver = mirt(A, y, config_path="config.yaml")
 ```
 
-Every algorithm shares the same entry point, so `tddip` and `dds` are called the same way. Example configs live in [benchmarks/configs/](benchmarks/configs/).
+Every algorithm shares the same entry point, so `tddip` and `dds` are called the same way. Example configs live in [configs/](configs/).
 
 Building the operator with `devices=[0, 1, 2, 3]` spreads the reconstruction across those GPUs, with no change to the algorithm.
 
