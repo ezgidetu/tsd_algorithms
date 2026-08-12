@@ -38,7 +38,19 @@ def _mp_worker_fn_bench(init_dict, task_q, result_q):
     sub_phase_times is a dict {'prior_map': [...],
     'data_consistency_map': [...]} of per-frame seconds, or None when
     _bench_enabled is False on the algo object.
+
+    Boot and loop live in _worker_loop_bench; this is only the error guard, so
+    a crash is reported to main instead of hanging it (mirrors _mp_worker_fn).
     """
+    from tsd_algorithms.parallel import _report_worker_error
+    try:
+        _worker_loop_bench(init_dict, task_q, result_q)
+    except Exception:
+        _report_worker_error(init_dict, result_q)
+
+
+def _worker_loop_bench(init_dict, task_q, result_q):
+    """Boot this rank, then serve instrumented 'step' tasks until shutdown."""
     import time as _time
     import torch
     import torch.distributed as dist
@@ -46,7 +58,7 @@ def _mp_worker_fn_bench(init_dict, task_q, result_q):
 
     # Operator/algorithm reconstruction, SHM param sync and NCCL rendezvous are
     # identical to the production worker — shared outright so they cannot drift.
-    algo, dev, no_inv, use_nccl = _worker_boot(init_dict)
+    algo, dev, has_inv, use_nccl = _worker_boot(init_dict, result_q)
     device_id = init_dict['device_id']
 
     # ------------------------------------------------------------------
@@ -100,12 +112,12 @@ def _mp_worker_fn_bench(init_dict, task_q, result_q):
 
             frame_data = {}
             variant_grads = {}
-            if no_inv:
+            if not has_inv:
                 algo._optimizer.step()
                 frame_data = _frame_data(algo._optimizer, frame_results_local)
                 algo.hidden_step(algo.current_state(), frame_results_local)
             else:
-                variant_grads = _variant_grads(algo._optimizer, frame_results_local)
+                variant_grads = _variant_grads(algo._optimizer, frame_results_local.keys())
                 gflat = algo.get_time_invariant_grad_flat()
                 if use_nccl:
                     dist.all_reduce(gflat, op=dist.ReduceOp.SUM)
@@ -294,7 +306,7 @@ class BenchTSDAlgorithm(TSDAlgorithm):
             halo = self._halo_for_worker(share) if windowed else {}
             self._worker_task_qs[i].put(('step', halo, share))
 
-        main_g_inv, all_losses, _main_fr, all_frame_data = \
+        main_g_inv, all_losses, all_frame_data = \
             self._compute_local_block(frame_lists[0], t_list, windowed)
         _t_phase1 = _time.perf_counter()
 
@@ -310,7 +322,7 @@ class BenchTSDAlgorithm(TSDAlgorithm):
         all_vgrads = {}
         for i in active:
             _, variant_grads, frame_losses, frame_data, sub_phase_times = \
-                self._worker_result_qs[i].get()
+                self._await_result(i)
             all_losses.update(frame_losses)
             all_vgrads.update(variant_grads)
             all_frame_data.update(frame_data)

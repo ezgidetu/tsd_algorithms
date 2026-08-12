@@ -13,9 +13,8 @@ its (C, H, W) tensor. There is no shared/independent-noise distinction to
 configure.
 
 Only Psi (prior_map) is coupled. The data-consistency map Gamma and the
-hidden step H stay frame-wise, per CLAUDE.tex's "DDS on 2D+t Breathing
-Shepp-Logan": Gamma runs its M-step CG update independently per frame
-(eq:dds), and H advances every x_t^(tau_k) -> x_t^(tau_{k+1}) by DDIM with
+hidden step H stay frame-wise: Gamma runs its M-step CG update independently
+per frame, and H advances every x_t^(tau_k) -> x_t^(tau_{k+1}) by DDIM with
 the same (tau_k, tau_{k+1}) pair for all t (requires_full_batch keeps every
 hidden state on the same tau_k). This module implements exactly that split,
 importing only the generic building blocks (TSDAlgorithm, CGOptimizer) that
@@ -158,7 +157,8 @@ class DDSVideoAlgorithm(TSDAlgorithm):
         # batch every step, so self.B == A.num_bins == T; M_t is the
         # per-frame measurement count. gamma_cg belongs ONLY on the rhs
         # (CGOptimizer.gamma): it cancels B, M_t and the 2 exactly, leaving
-        # rhs = -gamma_user·A_t^T(A_t x_t - y_t), matching eq:dds in CLAUDE.tex.
+        # rhs = -gamma_user·A_t^T(A_t x_t - y_t), the raw likelihood gradient
+        # that the damped solve (I + gamma_user·A_t^T A_t) delta_t = rhs expects.
         # The matvec's own (I + λ·A^T A) identity-vs-data weighting must use the
         # RAW gamma_user, not gamma_cg — gamma_cg is B*M_t times larger (a pure
         # normalization artifact, unrelated to how much to trust the data), and

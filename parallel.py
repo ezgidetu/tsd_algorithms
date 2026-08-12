@@ -34,12 +34,23 @@ import torch.distributed as dist
 import importlib
 import inspect
 import os
+import pickle
+import queue
 import socket
+import sys
+import traceback
+import warnings
+import weakref
 
 import numpy as np
 import torch
 
 from tomosipo_dynamic.DynamicData import is_dynamic_data
+
+# How long main waits on a worker's result before checking that it is still
+# alive.  A liveness poll interval, not a deadline on the step itself — a
+# worker that is merely slow keeps being waited on.
+_RESULT_POLL_S = 5.0
 
 
 def _free_port():
@@ -81,23 +92,42 @@ def _read_shm(name, numel):
         shm.close()
 
 
-def _worker_boot(init_dict):
-    """Rebuild the solver for one worker rank; returns (algo, dev, no_inv, use_nccl).
+def _unlink_shm(blocks):
+    """Release the init segments.  Never raises — also runs from a finalizer.
+
+    These are theta-sized (hundreds of MB), and an unlinked-but-never-released
+    segment survives the process in /dev/shm, so this must run even when the
+    engine is never closed explicitly.
+    """
+    while blocks:
+        shm = blocks.pop()
+        try:
+            shm.close()
+            shm.unlink()
+        except Exception:
+            pass
+
+
+def _worker_boot(init_dict, result_q):
+    """Rebuild the solver for one worker rank; returns (algo, dev, has_inv, use_nccl).
+
+    Puts ('ready', device_id) on result_q once the solver is up and before
+    joining the NCCL rendezvous; _setup_workers waits for those.
+
+    has_inv matches MultiGPUEngine._has_inv in the main process, so the two
+    sides of a mirrored branch read the same way round.
 
     Shared verbatim by _mp_worker_fn and the bench worker (algo_bench.py) so the
-    two cannot drift — see CLAUDE.md, "production ↔ bench mirroring".
+    two cannot drift.
     """
-    import sys
     sys.path.insert(0, init_dict['project_root'])
-
-    from tomosipo_dynamic.DynamicOperator import dynamicoperator
 
     device_id = init_dict['device_id']
     inv_numel = init_dict['inv_numel']
     var_numel = init_dict['var_numel']
     h_numel   = init_dict['h_numel']
     y_shape   = tuple(init_dict['y_shape'])
-    no_inv    = (inv_numel == 0)          # True for DDS / CG-based algorithms
+    has_inv   = (inv_numel > 0)           # False for DDS / CG-based algorithms
 
     # --- one-time init data, read out of SHM and detached from it ---
     y_np   = _read_shm(init_dict['y_shm_name'], int(np.prod(y_shape))).reshape(y_shape)
@@ -108,7 +138,8 @@ def _worker_boot(init_dict):
     # --- reconstruct operator and algorithm on this GPU ---
     dev = torch.device(f'cuda:{device_id}')
     torch.cuda.set_device(device_id)   # bind this rank's default device (NCCL uses it)
-    A_worker = dynamicoperator(**init_dict['A_init_args'], devices=[device_id])
+    A_cls = getattr(importlib.import_module(init_dict['A_cls_module']), init_dict['A_cls_name'])
+    A_worker = A_cls(**init_dict['A_init_args'], devices=[device_id])
     y_tensor = torch.from_numpy(y_np).pin_memory()
 
     config_worker = SimpleNamespace(**init_dict['config_dict'])
@@ -137,14 +168,21 @@ def _worker_boot(init_dict):
         # Thereafter the worker advances its own frames' h_t via hidden_step.
         algo.set_hidden_state_flat(torch.from_numpy(h_np))
 
+    # --- boot finished: check in with main before blocking in the rendezvous ---
+    # Main cannot watch for a dead worker while it is itself blocked in
+    # init_process_group, so anything that raises above this line has to be
+    # reported while main is still listening — otherwise it stalls there for the
+    # full NCCL timeout and reports that instead of the real failure.
+    result_q.put(('ready', device_id))
+
     # --- join the NCCL group for the θ-grad all-reduce (has-θ algorithms, N>1) ---
-    use_nccl = (not no_inv) and init_dict.get('world_size', 1) > 1
+    use_nccl = has_inv and init_dict['world_size'] > 1
     if use_nccl:
         os.environ['MASTER_ADDR'] = init_dict['master_addr']
         os.environ['MASTER_PORT'] = str(init_dict['master_port'])
         dist.init_process_group('nccl', rank=init_dict['rank'],
                                 world_size=init_dict['world_size'])
-    return algo, dev, no_inv, use_nccl
+    return algo, dev, has_inv, use_nccl
 
 
 def _frame_data(optimizer, frame_results):
@@ -177,16 +215,38 @@ def _variant_grads(optimizer, frames):
     return out
 
 
+def _report_worker_error(init_dict, result_q):
+    """Ship this rank's traceback to main as ('error', device_id, traceback).
+
+    Main blocks on result_q, so a worker that dies without reporting hangs the
+    whole run instead of failing it.  Shared with the bench worker
+    (algo_bench.py) so the two report identically.
+    """
+    result_q.put(('error', init_dict['device_id'], traceback.format_exc()))
+
+
 def _mp_worker_fn(init_dict, task_q, result_q):
     """Persistent worker — one per GPU, module-level so it is picklable under 'spawn'.
 
-    Mirrors MultiGPUEngine._compute_local_block below, which runs the same
-    per-step protocol for device 0 in the main process (CLAUDE.md, "production
-    ↔ bench mirroring").  Keep both in sync.
+    Boot and step loop live in _worker_loop; this is only the error guard that
+    turns a crash into a reported failure rather than a hang.
 
-    Result tuple: (device_id, variant_grads, frame_losses, frame_data)
+    Result tuple: (device_id, variant_grads, frame_losses, frame_data), or
+    ('error', device_id, traceback) if this rank raised.
     """
-    algo, dev, no_inv, use_nccl = _worker_boot(init_dict)
+    try:
+        _worker_loop(init_dict, task_q, result_q)
+    except Exception:
+        _report_worker_error(init_dict, result_q)
+
+
+def _worker_loop(init_dict, task_q, result_q):
+    """Boot this rank, then serve one 'step' task per iteration until shutdown.
+
+    Mirrors MultiGPUEngine._compute_local_block below, which runs the same
+    per-step protocol for device 0 in the main process.  Keep both in sync.
+    """
+    algo, dev, has_inv, use_nccl = _worker_boot(init_dict, result_q)
     device_id = init_dict['device_id']
 
     while True:
@@ -217,14 +277,14 @@ def _mp_worker_fn(init_dict, task_q, result_q):
 
         frame_data = {}
         variant_grads = {}
-        if no_inv:
+        if not has_inv:
             # DDS: the per-frame CG step is local (no shared θ to reduce);
             # step, advance this worker's h_t, and ship x_tilde back to main.
             algo._optimizer.step()
             frame_data = _frame_data(algo._optimizer, frame_results)
             algo.hidden_step(algo.current_state(), frame_results)
         else:
-            variant_grads = _variant_grads(algo._optimizer, frame_results)
+            variant_grads = _variant_grads(algo._optimizer, frame_results.keys())
             gflat = algo.get_time_invariant_grad_flat()
             if use_nccl:
                 dist.all_reduce(gflat, op=dist.ReduceOp.SUM)
@@ -315,9 +375,11 @@ class MultiGPUEngine:
 
         self._shm_blocks = []
         inv_name = self._publish_shm(inv_np, inv_numel)
-        var_name = self._publish_shm(var_np, max(var_numel, 1))
-        h_name   = self._publish_shm(h_np,   max(h_numel, 1))
+        var_name = self._publish_shm(var_np, var_numel)
+        h_name   = self._publish_shm(h_np,   h_numel)
         y_name   = self._publish_shm(y_np.ravel(), y_np.size)
+        # Unlink even if close() is never called and __del__ never fires.
+        weakref.finalize(self, _unlink_shm, self._shm_blocks)
 
         A_kwargs    = self._A.get_init_args()
         config_dict = self._build_config_dict()
@@ -327,9 +389,8 @@ class MultiGPUEngine:
         # GPU's frame block in-process (no separate worker there), so device 0
         # holds one solver instead of main + worker.  A single-device operator
         # drives main's local FP/BP (self._A stays multi-device for dispatch).
-        from tomosipo_dynamic.DynamicOperator import dynamicoperator
         frame_lists   = self._assign_frames(T, n_gpus)
-        self._A_local = dynamicoperator(**A_kwargs, devices=[devices[0]])
+        self._A_local = type(self._A)(**A_kwargs, devices=[devices[0]])
         self._has_inv = inv_numel > 0
 
         # NCCL rendezvous for the θ-grad all-reduce (has-θ algorithms, N>1).
@@ -353,6 +414,8 @@ class MultiGPUEngine:
                 'device_id':       devices[w],
                 'batch_size':      self.B,          # global B for grad normalization
                 'A_init_args':     A_kwargs,
+                'A_cls_module':    type(self._A).__module__,
+                'A_cls_name':      type(self._A).__name__,
                 'y_shm_name':      y_name,
                 'y_shape':         y_shape,
                 'inv_shm_name':    inv_name,
@@ -369,7 +432,11 @@ class MultiGPUEngine:
                 'master_addr':     master_addr,
                 'master_port':     master_port,
             }
-            task_q, result_q = ctx.SimpleQueue(), ctx.SimpleQueue()
+            # Results come back on a Queue (not SimpleQueue) so main can wait
+            # with a timeout and check the worker is still alive — see
+            # _await_result.  Tasks stay on a SimpleQueue: only the worker
+            # blocks there, and it dies with main as a daemon.
+            task_q, result_q = ctx.SimpleQueue(), ctx.Queue()
             proc = ctx.Process(target=self._worker_fn,
                                args=(init_dict, task_q, result_q),
                                daemon=True)
@@ -377,6 +444,12 @@ class MultiGPUEngine:
             self._workers.append(proc)
             self._worker_task_qs.append(task_q)
             self._worker_result_qs.append(result_q)
+
+        # Wait for every worker to report a finished boot.  Until this returns,
+        # a worker that died on the way up is still detectable; past main's own
+        # init_process_group below it is not.
+        for i in range(len(self._workers)):
+            self._await_result(i)
 
         # Main joins the group as rank 0 (blocks until all workers rendezvous).
         if self._use_nccl:
@@ -387,39 +460,58 @@ class MultiGPUEngine:
 
     def _build_config_dict(self):
         """Serialise self._config into a picklable dict for worker processes."""
-        import pickle as _pickle
         config_dict = {}
+        dropped = []
         for key, val in vars(self._config).items():
             try:
-                _pickle.dumps(val)
+                pickle.dumps(val)
                 config_dict[key] = val
             except Exception:
-                pass
+                dropped.append(key)
+        if dropped:
+            # Workers rebuild their config from this dict, so anything dropped
+            # here is a field main has and they do not.  Harmless if nothing
+            # reads it, silently divergent results if something does.
+            warnings.warn(
+                "multi-GPU: config fields are not picklable and will be missing "
+                f"in the worker processes: {sorted(dropped)}",
+                RuntimeWarning, stacklevel=2,
+            )
         if hasattr(self._optimizer, 'lrinv'):
             config_dict.setdefault('lr_inv', self._optimizer.lrinv)
         if hasattr(self._optimizer, 'lrvar'):
             config_dict.setdefault('lr_var', self._optimizer.lrvar)
         return config_dict
 
+    def close(self):
+        """Shut the workers down and release their shared memory.
+
+        Idempotent, so callers that want the GPUs and /dev/shm back at a known
+        point can call it without worrying whether __del__ already ran.
+        """
+        self._teardown_workers()
+
     def _teardown_workers(self):
         """Best-effort shutdown; runs from __del__, so nothing here may raise."""
         if self._workers is None:
+            _unlink_shm(getattr(self, '_shm_blocks', []))
             return
         for tq in self._worker_task_qs:
-            try: tq.put(None)
-            except Exception: pass
+            try:
+                tq.put(None)
+            except Exception:
+                pass
         for proc in self._workers:
             proc.join(timeout=10)
             if proc.is_alive():
                 proc.terminate()
         if getattr(self, '_use_nccl', False) and dist.is_initialized():
-            try: dist.destroy_process_group()
-            except Exception: pass
-        for shm in getattr(self, '_shm_blocks', []):
-            try: shm.close(); shm.unlink()
-            except Exception: pass
-        self._workers    = None
-        self._shm_blocks = []
+            try:
+                dist.destroy_process_group()
+            except Exception:
+                pass
+        _unlink_shm(getattr(self, '_shm_blocks', []))
+        self._workers = None
 
     def __del__(self):
         try:
@@ -446,16 +538,18 @@ class MultiGPUEngine:
         return {t: self._optimizer.time_variant_params[t][0].detach().cpu()
                 for t in neighbors if 0 <= t < self.T}
 
-    def _compute_local_block(self, frames, t_list, windowed):
+    def _compute_local_block(self, block_frames, t_list, windowed):
         """Run device-0's frame block in the main process (it is worker 0).
 
-        Mirrors _mp_worker_fn's compute above (CLAUDE.md, "production ↔ bench
-        mirroring" — keep both in sync), on a single-device operator so all
-        FP/BP stay on device 0.  Main already holds every variant param, so it
-        builds its own neighbours — no halo injection needed.
-        Returns (g_inv_flat | None, losses, frame_results, frame_data).
+        Mirrors _worker_loop's compute above (keep both in sync), on a
+        single-device operator so all FP/BP stay on device 0.  Main already
+        holds every variant param, so it
+        builds its own neighbours — no halo injection needed.  The single
+        intended divergence from the worker is hidden_step; see the comment at
+        the no-inv branch before restoring symmetry there.
+        Returns (g_inv_flat | None, losses, frame_data).
         """
-        block = set(frames)
+        block  = set(block_frames)
         frames = [t for t in t_list if t in block]   # this rank's share of the batch
         A_saved = self._A
         self._A = self._A_local
@@ -475,30 +569,76 @@ class MultiGPUEngine:
             if not self._has_inv:
                 # No-inv (DDS): the per-frame step happens here, like the worker.
                 self._optimizer.step()
-                frame_data = _frame_data(self._optimizer, {t: fr.get(t) for t in frames})
-                self.hidden_step(state, fr)
+                # Only eps has to travel.  Unlike a worker's frames, main's phi
+                # is already current and on-device after step(), so it skips the
+                # x_tilde GPU->CPU->GPU roundtrip _frame_data does; the None
+                # tells _fold_worker_results there is nothing to copy back.
+                for t in frames:
+                    r = fr.get(t)
+                    frame_data[t] = (None, r.get("eps") if isinstance(r, dict) else None)
+                # Deliberately no hidden_step here — the one asymmetry with the
+                # worker.  A worker must advance its own frames' h_t locally
+                # (main never receives them back), but main advances the whole
+                # sequence once in TSDAlgorithm.step, after every rank's phi and
+                # eps have been folded in.  Advancing main's own block here too
+                # would double-increment DDS's current_sampling_idx, skipping a
+                # tau level and desynchronizing _ddim_noise from the workers.
         finally:
             self._A = A_saved
-        return g_inv, losses, fr, frame_data
+        return g_inv, losses, frame_data
 
     def _fold_worker_results(self, t_list, all_vgrads, all_losses, all_frame_data):
         """Fold the workers' returns into main's state so it holds the full
         per-frame sequence for eval/save/output."""
         # Worker frames' variant grads (main's own block grads are already set).
-        if self._optimizer.time_variant_grads and not all_frame_data:
+        # No-inv ranks stepped phi themselves, so there is nothing to fold there.
+        if self._has_inv and self._optimizer.time_variant_grads:
             for t, g_cpu in all_vgrads.items():
                 if g_cpu is not None:
                     self._optimizer.time_variant_grads[t] = [g_cpu.to(self.device)]
 
         self._last_frame_results = {t: {"loss": all_losses[t]} for t in t_list}
         for t, (x_tilde_cpu, eps_cpu) in all_frame_data.items():
-            param = self._optimizer.time_variant_params[t][0]
-            param.copy_(x_tilde_cpu.to(param.device, non_blocking=True))
+            if x_tilde_cpu is not None:   # None = main's own frame, already current
+                param = self._optimizer.time_variant_params[t][0]
+                param.copy_(x_tilde_cpu.to(param.device, non_blocking=True))
             if t in self._last_frame_results:
                 self._last_frame_results[t]["eps"] = (
                     eps_cpu.to(self.device, non_blocking=True)
                     if isinstance(eps_cpu, torch.Tensor) else eps_cpu
                 )
+
+    def _await_result(self, i):
+        """Worker i's result for this step, raising if it failed or died.
+
+        A plain blocking get turns any worker crash into a hang: the run stops
+        making progress with no traceback and no exit.  Polling instead lets a
+        dead process be noticed and reported.
+
+        Note this covers failures during a step, not during startup — a worker
+        that dies before the NCCL rendezvous leaves main blocked in
+        init_process_group, bounded only by its own (30 min) default timeout.
+        """
+        proc, result_q = self._workers[i], self._worker_result_qs[i]
+        res = None
+        while res is None:
+            try:
+                res = result_q.get(timeout=_RESULT_POLL_S)
+            except queue.Empty:
+                if proc.is_alive():
+                    continue                # merely slow — keep waiting
+                try:                        # dead: catch a report still in flight
+                    res = result_q.get(timeout=_RESULT_POLL_S)
+                except queue.Empty:
+                    raise RuntimeError(
+                        f"multi-GPU worker (pid {proc.pid}) exited with code "
+                        f"{proc.exitcode} without reporting a result"
+                    ) from None
+        if isinstance(res, tuple) and res and res[0] == 'error':
+            raise RuntimeError(
+                f"multi-GPU worker on device {res[1]} failed:\n{res[2]}"
+            )
+        return res
 
     def _multi_gpu_batch(self, t_list):
         """One-step SPMD batch.
@@ -515,11 +655,12 @@ class MultiGPUEngine:
         # workers get a task; each computes only its share of the sampled batch
         # (empty share → zero θ-grad contribution).
         for i, blk in enumerate(worker_frames):
-            share = [t for t in t_list if t in set(blk)]
+            blk_set = set(blk)
+            share = [t for t in t_list if t in blk_set]
             halo  = self._halo_for_worker(share) if windowed else {}
             self._worker_task_qs[i].put(('step', halo, share))
 
-        main_g_inv, all_losses, _main_fr, all_frame_data = \
+        main_g_inv, all_losses, all_frame_data = \
             self._compute_local_block(frame_lists[0], t_list, windowed)
 
         # ---- all-reduce θ-grad across all ranks (rank 0 = main) ----
@@ -530,8 +671,8 @@ class MultiGPUEngine:
 
         # ---- collect workers' variant grads / losses / DDS frame_data ----
         all_vgrads = {}
-        for result_q in self._worker_result_qs:
-            _, variant_grads, frame_losses, frame_data = result_q.get()
+        for i in range(len(self._worker_result_qs)):
+            _, variant_grads, frame_losses, frame_data = self._await_result(i)
             all_losses.update(frame_losses)
             all_vgrads.update(variant_grads)
             all_frame_data.update(frame_data)

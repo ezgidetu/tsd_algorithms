@@ -117,7 +117,8 @@ class DDSAlgorithm(TSDAlgorithm):
         # per-frame measurement count (y_t.numel()), uniform across frames for
         # the standard rebin scheme. gamma_cg belongs ONLY on the rhs
         # (CGOptimizer.gamma): it cancels B, M_t and the 2 exactly, leaving
-        # rhs = -gamma_user * A_t^T(A_t x_t - y_t), matching eq:dds in CLAUDE.tex.
+        # rhs = -gamma_user * A_t^T(A_t x_t - y_t), the raw likelihood gradient
+        # that the damped solve (I + gamma_user*A_t^T A_t) delta_t = rhs expects.
         # The matvec's own (I + lambda*A^T A) identity-vs-data weighting must use
         # the RAW gamma_user, not gamma_cg -- gamma_cg is B*M_t times larger (a
         # pure normalization artifact, unrelated to how much to trust the data),
