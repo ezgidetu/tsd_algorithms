@@ -65,7 +65,9 @@ def dict_to_namespace(d):
 
 
 def load_config(path):
-    with open(path) as f:
+    # YAML is UTF-8 by spec, and the configs carry non-ASCII in their comments,
+    # so do not let the locale pick the codec.
+    with open(path, encoding="utf-8") as f:
         return dict_to_namespace(yaml.safe_load(f))
 
 

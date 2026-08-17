@@ -58,7 +58,7 @@ def _worker_loop_bench(init_dict, task_q, result_q):
 
     # Operator/algorithm reconstruction, SHM param sync and NCCL rendezvous are
     # identical to the production worker — shared outright so they cannot drift.
-    algo, dev, has_inv, use_nccl = _worker_boot(init_dict, result_q)
+    algo, dev, has_inv, use_nccl = _worker_boot(init_dict)
     device_id = init_dict['device_id']
 
     # ------------------------------------------------------------------

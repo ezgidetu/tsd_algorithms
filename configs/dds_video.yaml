@@ -11,7 +11,7 @@ istest: false
 # for a state_dict -> TorchScript converter). DDSVideoAlgorithm._load_model just
 # does torch.jit.load, so no model source is needed here, only the bundle:
 model:
-  ckpt_load_name: "video_diffusion_training/video_model_traced.pt"
+  ckpt_load_name: "tsd_algorithms/models/pretrained/video_model_traced.pt"
 
 diffusion:
   beta_schedule: "cosine"

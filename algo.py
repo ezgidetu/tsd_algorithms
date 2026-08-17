@@ -149,9 +149,6 @@ class TSDAlgorithm(MultiGPUEngine):
             self._sweep_queue = []
             self.epoch = 0
 
-            # Set by upstream_grads each frame; the regularizer terms reuse it.
-            self._grad_scale_last = None
-
     # ---------- subclass interface ----------
 
     def current_state(self):
@@ -331,14 +328,13 @@ class TSDAlgorithm(MultiGPUEngine):
 
     # ---------- batch helpers ----------
 
-    def _apply_invariant_regularizer(self, scale=None):
+    def _apply_invariant_regularizer(self):
         """Add R_theta gradient into the optimizer before step()."""
-        scale = self._regularizer_scale() if scale is None else scale
         if self.invariant_regularizer is not None:
             p_inv = self._optimizer.time_invariant_params
             if p_inv:
                 g_theta = self.invariant_regularizer.grad_theta(p_inv[0], self)
-                self._optimizer.accumulate_grad(0, grads_invariant=[g_theta * scale],
+                self._optimizer.accumulate_grad(0, grads_invariant=[g_theta],
                                                 grads_variant=[])
 
     def _single_gpu_batch(self, t_list):
@@ -354,6 +350,15 @@ class TSDAlgorithm(MultiGPUEngine):
                            for t in t_list}
             else:
                 proxies = self.prior_map(t_list, state=state, requires_grad=True)
+                # A global Psi scores the whole set at once, so every frame comes
+                # back on the one device it ran on.  Place x_t on its own frame's
+                # device, or Gamma meets a y_t that upstream_grads has already
+                # moved to device_for(t).  aux_t is deliberately left where Psi
+                # produced it: it is opaque payload the method carries to its own
+                # hidden_step, which runs on self.device.  No-op on one device.
+                proxies = {t: (self._move_to_frame_device(x_t, self._A.device_for(t)),
+                               aux_t)
+                           for t, (x_t, aux_t) in proxies.items()}
 
             if self.data_consistency_map_temporal_scope != 'frame-wise':
                 for t, (x_t, _) in proxies.items():
@@ -447,41 +452,31 @@ class TSDAlgorithm(MultiGPUEngine):
 
     # ---------- downstream gradient ----------
 
-    def downstream_grads(self, x_t, grad_x_t, t, scale=None):
-        scale = self._regularizer_scale() if scale is None else scale
+    def downstream_grads(self, x_t, grad_x_t, t):
         grads_variant = [grad_x_t]
         if self.variant_regularizer is not None and isinstance(self._optimizer, TSDOptimizer):
             p_t = self._optimizer.time_variant_params[t]
             if p_t:
                 g_phi = self.variant_regularizer.grad_phi_t(p_t[0], t, self)
-                grads_variant = [grad_x_t + g_phi * scale]
+                grads_variant = [grad_x_t + g_phi]
         self._optimizer.accumulate_grad(t, grads_invariant=[], grads_variant=grads_variant)
 
     def grad_scale(self, M_t):
-        """Factor applied to every gradient term, data and regularizer alike.
+        """Factor applied to the data-term gradient.
 
-        2/(B*M_t) turns the data term into data_loss = mean((Ax-y)^2).  The
-        regularizer gradients carry the same factor, so the weights of
-        Eq. objective_reg keep their meaning relative to the data term
-        whatever the geometry.  Override (or pass an explicit ``scale``) when
-        M_t must not set the balance, e.g. progressive unbinning, where M_t
-        halves at every split while the regularizer weight should not move.
+        Default 2/B leaves the data term a sum over the frame's measurements,
+        which is what the learning rates and regularizer weights in the configs
+        are tuned against.  Set config.normalize_by_measurements to divide by
+        M_t as well, making the data term mean((Ax-y)^2) and so independent of
+        how many measurements a frame carries.  That matters when M_t moves
+        during a run, e.g. progressive unbinning, where it halves at every
+        split; it also shrinks the gradient by M_t, so the learning rates must
+        be scaled up by the same factor.  Regularizer gradients never carry
+        this factor, so their weights keep the meaning they were tuned with.
         """
-        return 2.0 / (self.B * M_t)
-
-    def _regularizer_scale(self):
-        """Scale for the parameter-space regularizer terms.
-
-        Normally the factor upstream_grads just used.  Under multi-GPU a rank
-        whose share of the batch is empty never calls upstream_grads, yet must
-        still apply the same R_theta as every other rank or theta desyncs, so
-        fall back to the factor implied by this rank's own y.
-        """
-        if self._grad_scale_last is None:
-            y0 = self._y[self._active_frames[0]]
-            self._grad_scale_last = self.grad_scale(
-                y0.numel() if self.is_torch else y0.size)
-        return self._grad_scale_last
+        if getattr(self._config, 'normalize_by_measurements', False):
+            return 2.0 / (self.B * M_t)
+        return 2.0 / self.B
 
     def upstream_grads(self, x_t, t, scale=None):
         A_t = self._A[t]
@@ -490,9 +485,6 @@ class TSDAlgorithm(MultiGPUEngine):
         M_t = y_t.numel() if self.is_torch else y_t.size
 
         scale = self.grad_scale(M_t) if scale is None else scale
-        # downstream_grads/_apply_invariant_regularizer reuse this rather than
-        # re-fetching y_t (a per-frame pull under DynamicData).
-        self._grad_scale_last = scale
 
         with self.no_grad_ctx:
             pred_t   = A_t(x_t)
@@ -503,7 +495,7 @@ class TSDAlgorithm(MultiGPUEngine):
             for regularizer in self.image_space_regularizers:
                 g_reg = regularizer.grad_x_t(x_t=x_t, t=t, algo=self)
                 if isinstance(g_reg, torch.Tensor) or g_reg != 0.0:
-                    grad_data.add_(g_reg * scale)
+                    grad_data.add_(g_reg)
             grad_x_t = grad_data
         return pred_t, grad_x_t
 

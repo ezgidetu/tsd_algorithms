@@ -108,11 +108,15 @@ def _unlink_shm(blocks):
             pass
 
 
-def _worker_boot(init_dict, result_q):
+def _worker_boot(init_dict):
     """Rebuild the solver for one worker rank; returns (algo, dev, has_inv, use_nccl).
 
-    Puts ('ready', device_id) on result_q once the solver is up and before
-    joining the NCCL rendezvous; _setup_workers waits for those.
+    Sets init_dict['ready_evt'] once the solver is up and before joining the
+    NCCL rendezvous; _setup_workers waits on those.  It has to be an Event and
+    not a queue message: a queue put only buffers, and its feeder thread never
+    runs once this process blocks in init_process_group holding the GIL, so
+    main would wait forever for a report that was already written.  Event.set()
+    posts synchronously on this thread.
 
     has_inv matches MultiGPUEngine._has_inv in the main process, so the two
     sides of a mirrored branch read the same way round.
@@ -173,7 +177,7 @@ def _worker_boot(init_dict, result_q):
     # init_process_group, so anything that raises above this line has to be
     # reported while main is still listening — otherwise it stalls there for the
     # full NCCL timeout and reports that instead of the real failure.
-    result_q.put(('ready', device_id))
+    init_dict['ready_evt'].set()
 
     # --- join the NCCL group for the θ-grad all-reduce (has-θ algorithms, N>1) ---
     use_nccl = has_inv and init_dict['world_size'] > 1
@@ -203,7 +207,10 @@ def _frame_data(optimizer, frame_results):
 def _variant_grads(optimizer, frames):
     """This rank's per-frame variant grads, on CPU, for main's full state.
 
-    φ is tiny next to the ~0.5 GB θ, so this stays a queue transfer.
+    φ_t is a handful of motion parameters per frame here (MIRT), or absent
+    entirely (TD-DIP keeps no per-frame parameters), so this stays a queue
+    transfer.  A method whose φ_t is image-sized, a dense deformation field
+    say, would make this path far too expensive.
     """
     if not optimizer.time_variant_grads:
         return {}
@@ -246,7 +253,7 @@ def _worker_loop(init_dict, task_q, result_q):
     Mirrors MultiGPUEngine._compute_local_block below, which runs the same
     per-step protocol for device 0 in the main process.  Keep both in sync.
     """
-    algo, dev, has_inv, use_nccl = _worker_boot(init_dict, result_q)
+    algo, dev, has_inv, use_nccl = _worker_boot(init_dict)
     device_id = init_dict['device_id']
 
     while True:
@@ -402,6 +409,7 @@ class MultiGPUEngine:
         self._workers          = []
         self._worker_task_qs   = []
         self._worker_result_qs = []
+        self._ready_evts       = []
         self._worker_meta = {
             'frame_lists':   frame_lists,
             'worker_frames': frame_lists[1:],   # aligned with the worker lists below
@@ -435,8 +443,13 @@ class MultiGPUEngine:
             # Results come back on a Queue (not SimpleQueue) so main can wait
             # with a timeout and check the worker is still alive — see
             # _await_result.  Tasks stay on a SimpleQueue: only the worker
-            # blocks there, and it dies with main as a daemon.
+            # blocks there, and it dies with main as a daemon.  The boot check-in
+            # is an Event rather than a queue message, for the reason given in
+            # _worker_boot; it rides in init_dict so it transfers by inheritance
+            # like the queues do.
             task_q, result_q = ctx.SimpleQueue(), ctx.Queue()
+            ready_evt = ctx.Event()
+            init_dict['ready_evt'] = ready_evt
             proc = ctx.Process(target=self._worker_fn,
                                args=(init_dict, task_q, result_q),
                                daemon=True)
@@ -444,12 +457,18 @@ class MultiGPUEngine:
             self._workers.append(proc)
             self._worker_task_qs.append(task_q)
             self._worker_result_qs.append(result_q)
+            self._ready_evts.append(ready_evt)
 
         # Wait for every worker to report a finished boot.  Until this returns,
         # a worker that died on the way up is still detectable; past main's own
-        # init_process_group below it is not.
-        for i in range(len(self._workers)):
-            self._await_result(i)
+        # init_process_group below it is not.  A worker that died still gets its
+        # traceback through: process teardown flushes the queue its error report
+        # was written to, so _await_result finds it.
+        for i, (evt, proc) in enumerate(zip(self._ready_evts, self._workers)):
+            while not evt.wait(timeout=_RESULT_POLL_S):
+                if not proc.is_alive():
+                    self._await_result(i)   # raises with the worker's traceback
+                    break
 
         # Main joins the group as rank 0 (blocks until all workers rendezvous).
         if self._use_nccl:
@@ -512,6 +531,7 @@ class MultiGPUEngine:
                 pass
         _unlink_shm(getattr(self, '_shm_blocks', []))
         self._workers = None
+        self._ready_evts = []
 
     def __del__(self):
         try:
@@ -615,9 +635,9 @@ class MultiGPUEngine:
         making progress with no traceback and no exit.  Polling instead lets a
         dead process be noticed and reported.
 
-        Note this covers failures during a step, not during startup — a worker
-        that dies before the NCCL rendezvous leaves main blocked in
-        init_process_group, bounded only by its own (30 min) default timeout.
+        Startup is covered separately: _setup_workers waits on each worker's
+        ready Event before joining the rendezvous, and routes a worker that died
+        on the way up back through here to surface its traceback.
         """
         proc, result_q = self._workers[i], self._worker_result_qs[i]
         res = None
