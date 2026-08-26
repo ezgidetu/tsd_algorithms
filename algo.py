@@ -723,6 +723,59 @@ class TSDAlgorithm(MultiGPUEngine):
                 self.step(step_num)
         return self.get_x_dyn(), self.get_opt_vars()
 
+    def rebin(self, *args, **kwargs):
+        """Change the operator's temporal binning on a live solver.
+
+        A subclass that can survive an operator rebin overrides this: it rebins
+        the operator (``self._A.rebin(*args, **kwargs)``), resamples whatever
+        holds its per-frame state onto the new frame count, then calls
+        ``self._apply_rebin(new_time_variant_params, y=regrouped_y)``.  There is
+        no single resampling rule that fits every method (motion parameters
+        interpolate, a latent trajectory re-interpolates between fixed
+        endpoints), so the base refuses rather than guess.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support mid-run rebin. Override "
+            "rebin: call self._A.rebin(...), resample the per-frame state, then "
+            "call self._apply_rebin(new_time_variant_params, y=regrouped_y)."
+        )
+
+    def _apply_rebin(self, time_variant_params, y=None):
+        """Rebuild every frame-indexed structure after the binning changed.
+
+        Called from a rebin override once the new per-frame parameters (and the
+        regrouped measurements) are ready.  Resizes the optimizer's per-frame
+        parameter and gradient buffers, resets the frame schedule, re-places the
+        per-frame state on its devices, and drops the multi-GPU workers so the
+        next step re-spawns them at the new frame count through the existing
+        lazy _setup_workers path.
+        """
+        scopes = (self.prior_map_temporal_scope,
+                  self.data_consistency_map_temporal_scope,
+                  self.hidden_step_temporal_scope)
+        if any(s != 'frame-wise' for s in scopes):
+            raise NotImplementedError(
+                "mid-run rebin is implemented for frame-wise scopes only; a "
+                "windowed or global map reshuffles frame ownership when T changes."
+            )
+
+        new_T = self._A.num_bins
+        self._optimizer.time_variant_params = [list(p_list) for p_list in time_variant_params]
+        self._optimizer.time_variant_grads  = [None] * new_T
+        self._optimizer.T = new_T
+
+        self.T = new_T
+        self.B = min(self.B, new_T)
+        if y is not None:
+            self._y = y
+
+        self._x_cache = {}
+        self._active_frames = list(range(new_T))
+        self._sweep_queue = []
+
+        self._place_frame_state()
+        self._teardown_workers()
+
     def _as_index_array(self, frames):
         return (torch.tensor(frames, dtype=torch.long, device=self.device)
                 if self.is_torch else np.asarray(frames, dtype=np.int64))

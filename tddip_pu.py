@@ -21,6 +21,7 @@ def tddip_pu(A, y, config_path=None, config=None, x_gt=None, solver=None):
     new_solver = solver is None
     if new_solver:
         solver = TDDIPPUAlgorithm(A, y, model, config)
+        solver.rebin(num_bins=1)   # begin the progressive-unbinning schedule
 
     if not getattr(config, "istest", False):
         recon = solver.run(config.n_iter)
@@ -47,11 +48,6 @@ class TDDIPPUAlgorithm(TDDIPAlgorithm):
     """
 
     def __init__(self, A, y, model, config):
-        if len(A._devices) > 1:
-            raise ValueError(
-                "TDDIPPUAlgorithm is single-GPU: multi-GPU workers replicate A "
-                "at spawn and would desync when A is rebinned mid-run."
-            )
         if is_dynamic_data(y):
             raise TypeError(
                 "TDDIPPUAlgorithm needs the stacked sinogram to regroup at each "
@@ -83,8 +79,6 @@ class TDDIPPUAlgorithm(TDDIPAlgorithm):
             self._y_angles = np.ascontiguousarray(
                 np.transpose(self._y, (1, 0, 2, 3)).reshape(R, T0 * P0, C))
 
-        self._set_binning(1)
-
     def _make_z(self, num_bins):
         if num_bins > 1:
             return torch.stack([
@@ -93,23 +87,28 @@ class TDDIPPUAlgorithm(TDDIPAlgorithm):
             ], dim=0)
         return self._z_start.unsqueeze(0)
 
-    def _set_binning(self, num_bins):
-        self._A.rebin(num_bins=num_bins)
-        self.T = self._A.num_bins
-        self.B = min(self._target_B, self.T)
-        self.z = self._make_z(self.T)
+    def rebin(self, *args, **kwargs):
+        """Re-bin A and regroup y, re-interpolating the latent trajectory.
+
+        The latent endpoints are fixed, so self.z at the new bin count is a
+        refinement of the same path; the sinogram is regrouped from its
+        angle-stacked copy. _apply_rebin then resizes the frame schedule and
+        drops any multi-GPU workers, which re-spawn at the new bin count on the
+        next step.
+        """
+        self._A.rebin(*args, **kwargs)
+        new_T = self._A.num_bins
+        self.z = self._make_z(new_T)
         y = self._A._coerce_range_shape(self._y_angles)
         if isinstance(y, torch.Tensor) and y.device.type == "cpu":
             y = y.pin_memory()
-        self._y = y
-        self._x_cache = {}
-        self._active_frames = list(range(self.T))
-        self._sweep_queue = []
+        self.B = self._target_B
+        self._apply_rebin(self._optimizer.time_variant_params, y=y)
 
     def run(self, num_steps):
         for step_num in range(num_steps):
             if (step_num > 0 and step_num % self.split_every == 0
                     and self.T < self._target_T):
-                self._set_binning(min(2 * self.T, self._target_T))
+                self.rebin(num_bins=min(2 * self.T, self._target_T))
             self.step(step_num)
         return self.get_x_dyn(), self.get_opt_vars()
