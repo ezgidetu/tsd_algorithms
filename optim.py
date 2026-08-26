@@ -206,19 +206,27 @@ class CGOptimizer(TSDOptimizer):
                 x0 = target
                 if self.device_fn is not None:
                     dev = self.device_fn(t)
-                    # Blocking on purpose: target/x0_bufs are plain (non-pinned)
-                    # CPU tensors, so non_blocking=True here is unsafe -- the
-                    # transfer can still be in flight when the next frame's GPU
-                    # work reuses the same memory, silently corrupting phi_t.
-                    x0  = x0.to(dev)
-                    g_t = g_t.to(dev)
+                    # Normally a no-op: the backbone places phi_t on the device
+                    # the frame runs on (frame_state_residency), so there is
+                    # nothing to move.  It only copies for a method that keeps
+                    # its state on the host, and then it is blocking on purpose,
+                    # because a plain (non-pinned) CPU tensor can still have a
+                    # transfer in flight when the next frame's GPU work reuses
+                    # the same memory, silently corrupting phi_t.
+                    if str(x0.device) != str(dev):
+                        x0 = x0.to(dev)
+                    if str(g_t.device) != str(dev):
+                        g_t = g_t.to(dev)
                 rhs    = -(self.gamma / 2.0) * g_t
                 matvec = lambda x, t=t: self.matvec_fn(t, x)
                 delta  = self._cg(matvec, rhs)
                 x_new  = x0 + delta
                 if self.clamp is not None:
                     x_new = x_new.clamp(*self.clamp)
-                target.copy_(x_new.to(target.device))
+                # Device-to-device when phi_t is already resident, a host copy
+                # only for the 'host' residency case.
+                target.copy_(x_new if x_new.device == target.device
+                             else x_new.to(target.device))
 
         return self.time_invariant_params, self.time_variant_params
 

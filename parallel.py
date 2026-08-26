@@ -189,19 +189,14 @@ def _worker_boot(init_dict):
     return algo, dev, has_inv, use_nccl
 
 
-def _frame_data(optimizer, frame_results):
-    """Per-frame (x_tilde, eps) returned to main on the no-θ (DDS) path.
+def _collect_frames(optimizer, frames):
+    """This rank's per-frame parameters, for main's one-off gather.
 
-    Main has no copy of these — the CG step ran on the owning rank — so they
-    travel back for it to assemble the full reconstruction.
+    The no-theta path leaves phi_t on the rank that computed it, so this is how
+    main assembles the full sequence when it is finally wanted.
     """
-    out = {}
-    for t, fr in frame_results.items():
-        eps = fr.get("eps") if isinstance(fr, dict) else None
-        if isinstance(eps, torch.Tensor):
-            eps = eps.detach().cpu().clone()
-        out[t] = (optimizer.time_variant_params[t][0].detach().cpu().clone(), eps)
-    return out
+    return {int(t): optimizer.time_variant_params[int(t)][0].detach().cpu().clone()
+            for t in frames}
 
 
 def _variant_grads(optimizer, frames):
@@ -260,6 +255,11 @@ def _worker_loop(init_dict, task_q, result_q):
         task = task_q.get()
         if task is None:            # shutdown
             break
+
+        if isinstance(task, tuple) and task[0] == 'collect':
+            result_q.put((device_id, _collect_frames(algo._optimizer, task[1])))
+            continue
+
         if not (isinstance(task, tuple) and task[0] == 'step'):
             continue
 
@@ -269,7 +269,7 @@ def _worker_loop(init_dict, task_q, result_q):
         halo, batch_frames = task[1], task[2]
         algo._optimizer.zero_grad()
 
-        if algo.data_consistency_map_temporal_scope == 'windowed':
+        if algo.uses_windowed_batch:
             # Inject the boundary neighbor params main sent, then run the
             # chunked windowed batch over this rank's share — its halo
             # regenerates x_{t±1} locally from the injected (replicated θ).
@@ -285,10 +285,14 @@ def _worker_loop(init_dict, task_q, result_q):
         frame_data = {}
         variant_grads = {}
         if not has_inv:
-            # DDS: the per-frame CG step is local (no shared θ to reduce);
-            # step, advance this worker's h_t, and ship x_tilde back to main.
+            # DDS: the per-frame CG step is local (no shared θ to reduce), so
+            # this rank steps phi_t and advances its own h_t and keeps both.
+            # Nothing is shipped per step — main collects the frames once, via
+            # the 'collect' task, when the full sequence is actually wanted.
+            # Returning them every step instead made the traffic grow with the
+            # device count while the compute per rank shrank, which turned the
+            # speedup over past two devices.
             algo._optimizer.step()
-            frame_data = _frame_data(algo._optimizer, frame_results)
             algo.hidden_step(algo.current_state(), frame_results)
         else:
             variant_grads = _variant_grads(algo._optimizer, frame_results.keys())
@@ -335,11 +339,32 @@ class MultiGPUEngine:
                       (self.prior_map_temporal_scope,
                        self.data_consistency_map_temporal_scope,
                        self.hidden_step_temporal_scope))
-        if coupled:
-            block = -(-T // n_gpus)  # ceil
-            return [list(range(w * block, min((w + 1) * block, T)))
-                    for w in range(n_gpus)]
-        return [list(range(w, T, n_gpus)) for w in range(n_gpus)]
+        if not coupled:
+            return [list(range(w, T, n_gpus)) for w in range(n_gpus)]
+
+        if self.prior_map_temporal_scope != 'frame-wise':
+            # A coupled Ψ is only defined on a whole chunk (for a pretrained
+            # clip model, exactly its clip length), so the split has to be in
+            # whole chunks or a rank would be handed a partial clip the model
+            # cannot score.  Fewer chunks than devices simply leaves the extra
+            # ranks empty, which the step protocol already allows.
+            C = max(1, self.temporal_chunk_size)
+            chunks = [list(range(s, min(s + C, T))) for s in range(0, T, C)]
+            # Balanced and still contiguous: the first len(chunks) % n_gpus ranks
+            # take one chunk more than the rest.  Dealing by a ceil-sized stride
+            # instead would hand the early ranks a full share and leave the last
+            # ones empty, which costs a round without buying anything.
+            base, rem = divmod(len(chunks), n_gpus)
+            blocks, c = [], 0
+            for w in range(n_gpus):
+                take = base + (1 if w < rem else 0)
+                blocks.append([t for chunk in chunks[c:c + take] for t in chunk])
+                c += take
+            return blocks
+
+        block = -(-T // n_gpus)  # ceil
+        return [list(range(w * block, min((w + 1) * block, T)))
+                for w in range(n_gpus)]
 
     def _publish_shm(self, values, numel):
         """Allocate a one-time-init SHM block and fill it; returns its name."""
@@ -591,7 +616,7 @@ class MultiGPUEngine:
                 self._optimizer.step()
                 # Only eps has to travel.  Unlike a worker's frames, main's phi
                 # is already current and on-device after step(), so it skips the
-                # x_tilde GPU->CPU->GPU roundtrip _frame_data does; the None
+                # x_tilde GPU->CPU->GPU roundtrip a gather would do; the None
                 # tells _fold_worker_results there is nothing to copy back.
                 for t in frames:
                     r = fr.get(t)
@@ -617,7 +642,15 @@ class MultiGPUEngine:
                 if g_cpu is not None:
                     self._optimizer.time_variant_grads[t] = [g_cpu.to(self.device)]
 
-        self._last_frame_results = {t: {"loss": all_losses[t]} for t in t_list}
+        if self._has_inv:
+            self._last_frame_results = {t: {"loss": all_losses[t]} for t in t_list}
+        else:
+            # No-theta ranks own their frames end to end and advance their own
+            # h_t, so main steps only the frames it computed itself.  Listing the
+            # others here would make main advance a hidden state it does not own
+            # and, worse, need their eps shipped over every step to do it.
+            self._last_frame_results = {t: {"loss": all_losses[t]}
+                                        for t in t_list if t in all_frame_data}
         for t, (x_tilde_cpu, eps_cpu) in all_frame_data.items():
             if x_tilde_cpu is not None:   # None = main's own frame, already current
                 param = self._optimizer.time_variant_params[t][0]
@@ -660,6 +693,25 @@ class MultiGPUEngine:
             )
         return res
 
+    def gather_worker_frames(self):
+        """Pull the workers' per-frame parameters into main, once.
+
+        Only the theta path needs this every step, since there the gradient has
+        to cross the ranks anyway.  A method with no theta keeps each frame on
+        the rank that computed it, so main asks for them when it actually wants
+        the whole sequence, which is when the reconstruction is read out.
+        """
+        if self._workers is None or self._has_inv:
+            return
+        worker_frames = self._worker_meta['worker_frames']
+        for i, blk in enumerate(worker_frames):
+            self._worker_task_qs[i].put(('collect', list(blk)))
+        for i in range(len(self._worker_result_qs)):
+            _, frames = self._await_result(i)
+            for t, value in frames.items():
+                param = self._optimizer.time_variant_params[t][0]
+                param.copy_(value.to(param.device))
+
     def _multi_gpu_batch(self, t_list):
         """One-step SPMD batch.
 
@@ -669,7 +721,7 @@ class MultiGPUEngine:
         """
         frame_lists   = self._worker_meta['frame_lists']
         worker_frames = self._worker_meta['worker_frames']
-        windowed      = self.data_consistency_map_temporal_scope == 'windowed'
+        windowed      = self.uses_windowed_batch
 
         # Every rank must join the same all_reduce collective each step, so all
         # workers get a task; each computes only its share of the sampled batch

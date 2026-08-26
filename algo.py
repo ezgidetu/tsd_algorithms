@@ -32,12 +32,48 @@ class TSDAlgorithm(MultiGPUEngine):
     data_consistency_map_temporal_scope = 'frame-wise'
     hidden_step_temporal_scope          = 'frame-wise'
 
+    # Does Γ's downstream half differentiate through the prior map?
+    #
+    # Γ has two halves that widen from different sources.  The upstream half
+    # A_t^T(A_t x_t - y_t) is an explicit adjoint and A never couples frames, so
+    # the data term is frame-wise for every method and only an image-space
+    # regularizer can widen it.  The downstream half routes that gradient into
+    # the parameters, and if it does so by backpropagating through Ψ then one
+    # backward pass spans every frame Ψ coupled, so Γ inherits Ψ's scope.
+    #
+    # True for methods that pull the gradient back through the generative map
+    # (SAMCIRT through M_t, TD-DIP through G_theta, DPS through the Tweedie
+    # Jacobian).  False for methods that optimize the clean per-frame parameter
+    # directly and never touch Ψ in the backward pass (DDS).  It only has an
+    # effect when Ψ itself is coupled (e.g., video prior).
+    #
+    # Defaults to True so that a method which never considers the question is
+    # serialized and correct rather than silently parallelized and wrong.
+    downstream_differentiates_prior_map = True
+
     # A 'windowed' (neighbor-coupled) Γ is processed in contiguous chunks with a
     # ±R halo, so only chunk+halo frames stay resident (the neighbor case is
     # handled in chunks, not by caching all T like 'global').
     # Both knobs are overridable via config.
     temporal_radius     = 1   # halo width R for the 'windowed' scope (TV: t±1)
     temporal_chunk_size = 2   # active frames processed per chunk
+
+    # Where a frame's own state lives.
+    #
+    #   'device' — time-variant parameters sit on device_for(t), the same device
+    #              the frame's work runs on.  Nothing crosses the host bus in a
+    #              step.  This is the default and what a method should want.
+    #   'host'   — they stay on the host and are streamed to the device each
+    #              step.  Correct only when the sequence cannot fit, since every
+    #              frame then costs a host round trip per iteration, and those
+    #              round trips do not parallelise: several processes issuing them
+    #              at once queue behind the driver's staging path, so a method
+    #              declaring 'host' will not scale across devices however little
+    #              it communicates.
+    #
+    # The backbone places the state, so a method does not decide this by where
+    # it happens to allocate a buffer.
+    frame_state_residency = 'device'
 
     # Note: Diffusion methods need the full active subsequence every iteration
     # so that all hidden states share the same τ_k (when run() partitions the
@@ -120,16 +156,46 @@ class TSDAlgorithm(MultiGPUEngine):
             # exchange (parallel.py:_halo_for_worker), without it, a
             # neighbor-coupled variant_regularizer would silently read stale
             # cross-GPU phi_t with no halo exchange at all.
-            coupling_regularizers = list(self.image_space_regularizers)
-            if self.variant_regularizer is not None:
-                coupling_regularizers.append(self.variant_regularizer)
+            # Derive Γ's two halves separately, since they widen from different
+            # sources, then keep the combined field as their max because that is
+            # what the dispatcher and the windowed path read.
+            #   upstream    an R_X term (e.g. temporal TV) reads neighbor x_t
+            #   downstream  a neighbor-coupled R_Phi reads neighbor phi_t, and a
+            #               downstream that backpropagates through Ψ inherits Ψ's
+            #               scope (see downstream_differentiates_prior_map)
+            # The data-fidelity term widens neither half.
             required_radius = 0
-            for p in coupling_regularizers:
+            upstream_scope   = self.data_consistency_map_temporal_scope
+            downstream_scope = self.data_consistency_map_temporal_scope
+
+            for p in self.image_space_regularizers:
                 scope = getattr(p, 'temporal_scope', 'frame-wise')
-                if TEMPORAL_SCOPE[scope] > TEMPORAL_SCOPE[self.data_consistency_map_temporal_scope]:
-                    self.data_consistency_map_temporal_scope = scope
+                if TEMPORAL_SCOPE[scope] > TEMPORAL_SCOPE[upstream_scope]:
+                    upstream_scope = scope
                 if scope != 'frame-wise':
                     required_radius = max(required_radius, getattr(p, 'required_radius', 1))
+
+            if self.variant_regularizer is not None:
+                p = self.variant_regularizer
+                scope = getattr(p, 'temporal_scope', 'frame-wise')
+                if TEMPORAL_SCOPE[scope] > TEMPORAL_SCOPE[downstream_scope]:
+                    downstream_scope = scope
+                if scope != 'frame-wise':
+                    required_radius = max(required_radius, getattr(p, 'required_radius', 1))
+
+            # The third widening source, which a single combined field could not
+            # express: a coupled Ψ couples Γ only through the backward pass.
+            if (self.downstream_differentiates_prior_map
+                    and TEMPORAL_SCOPE[self.prior_map_temporal_scope]
+                        > TEMPORAL_SCOPE[downstream_scope]):
+                downstream_scope = self.prior_map_temporal_scope
+
+            self.upstream_temporal_scope   = upstream_scope
+            self.downstream_temporal_scope = downstream_scope
+            self.data_consistency_map_temporal_scope = (
+                upstream_scope
+                if TEMPORAL_SCOPE[upstream_scope] >= TEMPORAL_SCOPE[downstream_scope]
+                else downstream_scope)
 
             self._x_cache = {} # Stays empty unless Γ's scope is widened beyond 'frame-wise'.
             self.temporal_radius = getattr(self._config, 'temporal_radius', self.temporal_radius)
@@ -140,6 +206,25 @@ class TSDAlgorithm(MultiGPUEngine):
                 # multi-GPU block boundaries.
                 self.temporal_radius = required_radius
             self.temporal_chunk_size = getattr(self._config, 'temporal_chunk_size', self.temporal_chunk_size)
+
+            # Does a step actually get dispatched across the devices?  Decided
+            # once here, after the chunk size is known, and the single source of
+            # truth for both update_batch and device_for.  A coupled Ψ is only
+            # defined on a whole chunk, so a sequence of one chunk has nothing
+            # to spread: spawning workers would add queue round trips to work
+            # that one device does anyway.
+            spreadable = (self.prior_map_temporal_scope == 'frame-wise'
+                          or self.T > self.temporal_chunk_size)
+            self._dispatches_frames = (
+                self.is_torch
+                and len(self._A.devices) > 1
+                and spreadable
+                and 'global' not in (self.prior_map_temporal_scope,
+                                     self.data_consistency_map_temporal_scope,
+                                     self.hidden_step_temporal_scope)
+                and self.hidden_step_temporal_scope == 'frame-wise')
+
+            self._place_frame_state()
 
             # Scheduling state: the active subsequence the solver currently
             # works on (all frames unless run() partitions into chunks, see
@@ -289,6 +374,61 @@ class TSDAlgorithm(MultiGPUEngine):
             self._x_cache[t] = x_t.detach() if isinstance(x_t, torch.Tensor) else x_t
         return frame_result
 
+    def _place_frame_state(self):
+        """Move each frame's time-variant parameters onto its own device.
+
+        Called once at init, after the scopes and the dispatch decision are
+        settled, so device_for(t) already reports where frame t will run.  A
+        method that allocated its buffers on the host without thinking about it
+        therefore still ends up device-resident.
+        """
+        if not self.is_torch or self.frame_state_residency != 'device':
+            return
+        for t, p_list in enumerate(self._optimizer.time_variant_params):
+            if t >= self.T:
+                break
+            target = self.device_for(t)
+            for i, p in enumerate(p_list):
+                if not isinstance(p, torch.Tensor) or str(p.device) == target:
+                    continue
+                if p._base is not None:
+                    # A view into a tensor the method still holds (SAMCIRT keeps
+                    # self.params and hands out self.params[t]).  Replacing it
+                    # here would leave the method reading the original while the
+                    # optimizer updated a copy, so leave placement to whoever
+                    # owns the storage.
+                    continue
+                p_list[i] = p.detach().to(target).requires_grad_(p.requires_grad)
+
+    @property
+    def uses_windowed_batch(self):
+        """Does a step go through the chunked windowed path?
+
+        True when Ψ or Γ reaches past its own frame without needing the whole
+        sequence.  A prior whose clip is shorter than the sequence is exactly
+        this case: it is evaluated once per chunk of temporal_chunk_size frames,
+        with a temporal_radius halo, the same way a temporal regularizer widens
+        Γ.  Read by the single-process path and by every rank of the multi-GPU
+        one, so a step cannot be blocked one way in one place and another way
+        elsewhere.
+        """
+        return 'windowed' in (self.prior_map_temporal_scope,
+                              self.data_consistency_map_temporal_scope)
+
+    def device_for(self, t):
+        """Device that frame t's work runs on.
+
+        Follows the operator's round-robin assignment while the step is really
+        dispatched across the devices.  When it is not, scattering the frames
+        buys nothing and costs a host-device round trip per frame to a device
+        the single process only ever visits in turn, so the work stays on the
+        main device instead.  Callers inside the algorithm use this rather than
+        the operator's own assignment for that reason.
+        """
+        if self._dispatches_frames:
+            return self._A.device_for(t)
+        return self._A.device_for(0)   # devices[0], the main device
+
     def _move_to_frame_device(self, value, target):
         if isinstance(value, torch.Tensor):
             return value if str(value.device) == target else value.to(target)
@@ -302,14 +442,14 @@ class TSDAlgorithm(MultiGPUEngine):
 
     def _prior_map_for_frame(self, t, requires_grad=False, state=None):
         state = self.current_state() if state is None else state
-        if self.prior_map_temporal_scope == 'global':
+        if self.prior_map_temporal_scope != 'frame-wise':
             # Single-frame reads (evaluate / get_x_dyn) go through the set
-            # convention: a global Ψ always receives a list of frames.
+            # convention: a coupled Ψ always receives a list of frames.
             result = self.prior_map([t], state=state, requires_grad=requires_grad)[t]
         else:
             result = self.prior_map(t, state=state, requires_grad=requires_grad)
         x_t, aux_t = result if (isinstance(result, tuple) and len(result) == 2) else (result, None)
-        target = self._A.device_for(t)
+        target = self.device_for(t)
         return (
             self._move_to_frame_device(x_t, target),
             self._move_to_frame_device(aux_t, target),
@@ -356,7 +496,7 @@ class TSDAlgorithm(MultiGPUEngine):
                 # moved to device_for(t).  aux_t is deliberately left where Psi
                 # produced it: it is opaque payload the method carries to its own
                 # hidden_step, which runs on self.device.  No-op on one device.
-                proxies = {t: (self._move_to_frame_device(x_t, self._A.device_for(t)),
+                proxies = {t: (self._move_to_frame_device(x_t, self.device_for(t)),
                                aux_t)
                            for t, (x_t, aux_t) in proxies.items()}
 
@@ -372,8 +512,7 @@ class TSDAlgorithm(MultiGPUEngine):
                 auxs = {t: a for t, (_, a) in proxies.items()}
                 frame_results = self.data_consistency_map(t_list, xs, auxs, state)
 
-        elif 'windowed' in (self.prior_map_temporal_scope,
-                            self.data_consistency_map_temporal_scope):
+        elif self.uses_windowed_batch:
             # Neighbor-coupled Γ (e.g. temporal TV): chunked path with a ±R halo
             # so only chunk+halo frames stay resident instead of all T.
             frame_results = self._windowed_batch(t_list, state)
@@ -409,8 +548,18 @@ class TSDAlgorithm(MultiGPUEngine):
             chunk = order[i:i + C]
             lo, hi = chunk[0], chunk[-1]
             halo = [t for t in range(lo - R, hi + R + 1) if 0 <= t < self.T]
-            proxies = {t: self._prior_map_for_frame(t, requires_grad=True, state=state)
-                       for t in halo}
+            if self.prior_map_temporal_scope != 'frame-wise':
+                # A coupled Ψ scores the chunk in one call, which is what a
+                # pretrained clip model requires: it cannot be asked for one
+                # frame at a time.  temporal_chunk_size is then the clip length
+                # and the halo is what the model sees beyond the frames it is
+                # being asked to produce.
+                proxies = self.prior_map(halo, state=state, requires_grad=True)
+                proxies = {t: (self._move_to_frame_device(x_t, self.device_for(t)), aux_t)
+                           for t, (x_t, aux_t) in proxies.items()}
+            else:
+                proxies = {t: self._prior_map_for_frame(t, requires_grad=True, state=state)
+                           for t in halo}
             for t, (x_t, _) in proxies.items():
                 self._x_cache[t] = x_t.detach() if isinstance(x_t, torch.Tensor) else x_t
             for t in chunk:
@@ -434,16 +583,11 @@ class TSDAlgorithm(MultiGPUEngine):
         """
         t_list = [int(t) for t in (t_indices.tolist() if isinstance(t_indices, torch.Tensor) else t_indices)]
 
-        scopes = (self.prior_map_temporal_scope,
-                  self.data_consistency_map_temporal_scope,
-                  self.hidden_step_temporal_scope)
         # Multi-GPU covers frame-wise Γ (disjoint) and windowed Γ (contiguous
         # blocks + boundary halo exchange).  Global anywhere still collects on
-        # the main GPU (single-GPU path) until step 3.
-        if (len(self._A.devices) > 1
-                and 'global' not in scopes
-                and self.prior_map_temporal_scope == 'frame-wise'
-                and self.hidden_step_temporal_scope == 'frame-wise'):
+        # the main GPU (single-GPU path) until step 3, and device_for then keeps
+        # the frames there instead of scattering them.
+        if self._dispatches_frames:
             if self._workers is None:
                 self._setup_workers()
             return self._multi_gpu_batch(t_list)
@@ -480,7 +624,7 @@ class TSDAlgorithm(MultiGPUEngine):
 
     def upstream_grads(self, x_t, t, scale=None):
         A_t = self._A[t]
-        dev = self._A.device_for(t) if self.is_torch else None
+        dev = self.device_for(t) if self.is_torch else None
         y_t = self._y[t].to(dev, non_blocking=True) if self.is_torch else self._y[t]
         M_t = y_t.numel() if self.is_torch else y_t.size
 
@@ -500,7 +644,7 @@ class TSDAlgorithm(MultiGPUEngine):
         return pred_t, grad_x_t
 
     def data_loss(self, pred_t, t):
-        dev = self._A.device_for(t) if self.is_torch else None
+        dev = self.device_for(t) if self.is_torch else None
         y_t = self._y[t].to(dev, non_blocking=True) if self.is_torch else self._y[t]
 
         if self._data_loss_fn is not None:
@@ -529,6 +673,10 @@ class TSDAlgorithm(MultiGPUEngine):
         return self._opt_vars
 
     def get_x_dyn(self):
+        # Frames a worker owns live on that worker until asked for, so collect
+        # them before assembling the sequence.  No-op on one device and on the
+        # theta path, where every step already brings them back.
+        self.gather_worker_frames()
         return dynamic_data(
             geometry=self._A.time_stacked_volume_geometry,
             frame_fn=lambda t: self._prior_map_for_frame(t, requires_grad=False)[0],

@@ -117,8 +117,21 @@ def dds_video(A, y, config_path=None, config=None, x_gt=None, solver=None):
 
 
 class DDSVideoAlgorithm(TSDAlgorithm):
-    requires_full_batch = True           # every hidden state must share the same τ_k
-    prior_map_temporal_scope = 'global'  # Ψ scores the whole active clip jointly
+    requires_full_batch = True             # every hidden state must share the same τ_k
+    # Ψ scores a clip jointly, so it reaches past its own frame but never needs
+    # the whole sequence: that is the windowed scope, with the clip length as the
+    # chunk size, declared exactly as a temporal regularizer declares its own.
+    # A movie no longer than one clip is then the degenerate case of a single
+    # chunk, and a longer one is swept in clip-sized chunks that the engine can
+    # spread over the devices in contiguous blocks.
+    prior_map_temporal_scope = 'windowed'
+    temporal_chunk_size      = 32          # clip length of the pretrained model
+    temporal_radius          = 0           # chunks do not overlap
+    # Γ optimizes the clean per-frame parameter directly (Eq. dds), so nothing
+    # backpropagates through Ψ and the coupling stays confined to the prior map.
+    # Without this the conservative default would widen Γ to global as well and
+    # serialize a data-consistency step that is genuinely frame-wise.
+    downstream_differentiates_prior_map = False
 
     def __init__(self, A, y, config):
         self.config = config
@@ -143,7 +156,13 @@ class DDSVideoAlgorithm(TSDAlgorithm):
         self._noise_seed = int(getattr(config, "seed", 0))
 
         vol_shape = tuple(A.domain_shape)[1:]
-        self.x = torch.randn(A.num_bins, *vol_shape)   # h^(τ_0): one spatiotemporal Gaussian draw
+        # h^(τ_0): one spatiotemporal Gaussian draw.  Drawn on the host so the
+        # values match a single-device run exactly (a CUDA generator would not),
+        # then placed where the frames run, so advancing h_t costs no host round
+        # trip.  A rank only ever touches the frames it owns.
+        self.x = torch.randn(A.num_bins, *vol_shape)
+        if self.frame_state_residency == 'device':
+            self.x = self.x.to(self.device)
 
         y_scale = float(getattr(config.sampling, "y_scale", 1.0))
         if y_scale != 1.0:
@@ -174,7 +193,7 @@ class DDSVideoAlgorithm(TSDAlgorithm):
             gamma=gamma_cg,
             n_iter=cg_iter,
             clamp=(0.0, 1.0),
-            device_fn=lambda t: self._A.device_for(t),
+            device_fn=lambda t: self.device_for(t),
         )
 
         super().__init__(A, y, optimizer=optimizer, config=config)
@@ -264,15 +283,21 @@ class DDSVideoAlgorithm(TSDAlgorithm):
             alpha = self.alphas_cumprod[j].to(self.device)
             a, b  = alpha.sqrt(), (1.0 - alpha).sqrt()
             if self.eta > 0.0:
-                noise = self._step_noise(state.h.shape, state.h.dtype).to(self.device, non_blocking=True)
+                # Drawn at full sequence shape so every rank sees the same values
+                # a single device would, then only this rank's frames are moved:
+                # at four devices that is a quarter of the traffic, same numbers.
+                noise_all = self._step_noise(state.h.shape, state.h.dtype)
+                local     = sorted(frame_results)
+                noise     = noise_all[local].to(self.device, non_blocking=True)
+                noise_at  = {t: i for i, t in enumerate(local)}
         for t, result in frame_results.items():
             x_tilde = state.phi[t][0].to(self.device, non_blocking=True)
             if j >= 0:
                 if self.eta > 0.0:
-                    x_tilde = a * (x_tilde * 2.0 - 1.0) + b * (self.eta * noise[t] + (1.0 - self.eta**2)**0.5 * result["eps"])
+                    x_tilde = a * (x_tilde * 2.0 - 1.0) + b * (self.eta * noise[noise_at[t]] + (1.0 - self.eta**2)**0.5 * result["eps"])
                 else:
                     x_tilde = a * (x_tilde * 2.0 - 1.0) + b * result["eps"]
-            state.h[t].copy_(x_tilde.detach().cpu())
+            state.h[t].copy_(x_tilde.detach())
         self.current_sampling_idx += 1
         return self.current_state()
 

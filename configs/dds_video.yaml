@@ -6,6 +6,7 @@ seed: 123
 gpu_num: 0
 save_period: 5
 istest: false
+normalize_by_measurements: true
 
 # (torch.jit.trace/script + torch.jit.save — see helper_scripts/convert_to_torchscript.py
 # for a state_dict -> TorchScript converter). DDSVideoAlgorithm._load_model just
@@ -24,8 +25,10 @@ sampling:
   cg_iter: 5                  # proximal CG iterations
   y_scale: 1.0                # divide y so reconstruction lies in [0, 1]
 
-# Clip length for the video model (all T frames are solved jointly if unset —
-# 'global' Ψ has no chunking by default). Set this if T exceeds what the
-# model / VRAM can take in one joint pass; run() then solves contiguous
-# chunks, temporally coupled via shared DDIM noise seeds.
-# max_active_frames: 16
+# Clip length of the video model. Ψ is a windowed map whose chunk is one clip,
+# so a movie longer than the clip is swept in clip-sized chunks and a movie no
+# longer than it is the single-chunk case. Chunks are temporally coupled via
+# the shared DDIM noise seeds, and with several devices they are assigned in
+# whole chunks, one or more per device.
+# temporal_chunk_size: 32     # defaults to the shipped model's clip length
+# temporal_radius: 0          # chunks do not overlap

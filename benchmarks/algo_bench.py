@@ -54,7 +54,7 @@ def _worker_loop_bench(init_dict, task_q, result_q):
     import time as _time
     import torch
     import torch.distributed as dist
-    from tsd_algorithms.parallel import _frame_data, _variant_grads, _worker_boot
+    from tsd_algorithms.parallel import _variant_grads, _worker_boot
 
     # Operator/algorithm reconstruction, SHM param sync and NCCL rendezvous are
     # identical to the production worker — shared outright so they cannot drift.
@@ -69,6 +69,12 @@ def _worker_loop_bench(init_dict, task_q, result_q):
         if task is None:            # shutdown
             break
 
+        if isinstance(task, tuple) and task[0] == 'collect':
+            # Mirrors the 'collect' branch of parallel._worker_loop.
+            from tsd_algorithms.parallel import _collect_frames
+            result_q.put((device_id, _collect_frames(algo._optimizer, task[1])))
+            continue
+
         if isinstance(task, tuple) and task[0] == 'step':
             # batch_frames = this rank's share of the sampled batch (may repeat
             # a frame under with-replacement sampling; may be empty — the rank
@@ -81,7 +87,7 @@ def _worker_loop_bench(init_dict, task_q, result_q):
             _ev = [] if bench else None
             frame_results_local = {}
             frame_losses = {}
-            if algo.data_consistency_map_temporal_scope == 'windowed':
+            if algo.uses_windowed_batch:
                 # Windowed runs untimed through the production chunked path; the
                 # per-frame CUDA-event timing below covers the frame-wise path.
                 for t_nb, phi_nb in halo.items():
@@ -113,8 +119,9 @@ def _worker_loop_bench(init_dict, task_q, result_q):
             frame_data = {}
             variant_grads = {}
             if not has_inv:
+                # Mirrors _mp_worker_fn: no-theta ranks keep their frames and
+                # main collects them once via the 'collect' task.
                 algo._optimizer.step()
-                frame_data = _frame_data(algo._optimizer, frame_results_local)
                 algo.hidden_step(algo.current_state(), frame_results_local)
             else:
                 variant_grads = _variant_grads(algo._optimizer, frame_results_local.keys())
@@ -291,7 +298,7 @@ class BenchTSDAlgorithm(TSDAlgorithm):
         frame_lists   = meta['frame_lists']
         worker_frames = meta['worker_frames']
         bench         = getattr(self, '_bench_enabled', False)
-        windowed = self.data_consistency_map_temporal_scope == 'windowed'
+        windowed = self.uses_windowed_batch
 
         # All ranks must join the same all_reduce each step; each computes only
         # its share of the sampled batch (empty share → zero θ-grad contribution).

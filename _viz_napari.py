@@ -3,7 +3,7 @@ import napari, dask.array as da
 from pathlib import Path
 
 # Output folder from the command line (falls back to a default).
-out = Path(sys.argv[1] if len(sys.argv) > 1 else "spect_TSD_TDDIP_output/veriton_12head/viz/recon_movie.zarr")
+out = Path(sys.argv[1] if len(sys.argv) > 1 else "spect_TSD_TDDIP_output/veriton_captures10/viz/")
 
 # One shared mapping for all layers — napari's per-layer auto-contrast picks
 # different limits per layer (and saturates the gt), making grayscales

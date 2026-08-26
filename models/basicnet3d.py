@@ -94,7 +94,7 @@ class CenterCrop3D(nn.Module):
 
 class Net3D(nn.Module):
     def __init__(self, opt):
-        """
+        """Nr
         Expects opt to provide:
           - input_nch, output_nch
           - ndf (base channels), Nr (repeats per scale), need_bias

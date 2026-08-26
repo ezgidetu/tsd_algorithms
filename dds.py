@@ -74,6 +74,10 @@ def dds(A, y, config_path=None, config=None, x_gt=None, solver=None):
 
 class DDSAlgorithm(TSDAlgorithm):
     requires_full_batch = True  # all hidden states must share the same τ_k
+    # Γ runs CG on the clean per-frame parameter, never through Ψ.  No effect
+    # while Ψ is frame-wise, declared so that swapping in a coupled prior does
+    # not silently widen Γ.
+    downstream_differentiates_prior_map = False
 
     def __init__(self, A, y, config):
         self.config = config
@@ -133,7 +137,7 @@ class DDSAlgorithm(TSDAlgorithm):
             gamma=gamma_cg,
             n_iter=cg_iter,
             clamp=(0.0, 1.0),
-            device_fn=lambda t: self._A.device_for(t),
+            device_fn=lambda t: self.device_for(t),
         )
 
         super().__init__(A, y, optimizer=optimizer, config=config)
