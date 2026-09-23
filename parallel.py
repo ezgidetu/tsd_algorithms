@@ -171,6 +171,11 @@ def _worker_boot(init_dict):
     if h_np is not None:
         # Thereafter the worker advances its own frames' h_t via hidden_step.
         algo.set_hidden_state_flat(torch.from_numpy(h_np))
+    # Every rank steps its own replica of theta, so a stateful optimizer (Adam
+    # moments) has to start from main's state too.  Empty on a fresh run, it
+    # only matters after load_state.
+    if init_dict['opt_state'] is not None:
+        algo._optimizer.load_state_dict(init_dict['opt_state'])
 
     # --- boot finished: check in with main before blocking in the rendezvous ---
     # Main cannot watch for a dead worker while it is itself blocked in
@@ -207,11 +212,12 @@ def _variant_grads(optimizer, frames):
     transfer.  A method whose φ_t is image-sized, a dense deformation field
     say, would make this path far too expensive.
     """
-    if not optimizer.time_variant_grads:
+    gvar = optimizer.get_time_variant_grads()
+    if not gvar:
         return {}
     out = {}
     for t in frames:
-        g_var = optimizer.time_variant_grads[t]
+        g_var = gvar[t]
         out[t] = (g_var[0].detach().cpu()
                   if g_var and len(g_var) > 0 and g_var[0] is not None else None)
     return out
@@ -292,7 +298,7 @@ def _worker_loop(init_dict, task_q, result_q):
             # Returning them every step instead made the traffic grow with the
             # device count while the compute per rank shrank, which turned the
             # speedup over past two devices.
-            algo._optimizer.step()
+            algo._optimizer.step(algo.step_context())
             algo.hidden_step(algo.current_state(), frame_results)
         else:
             variant_grads = _variant_grads(algo._optimizer, frame_results.keys())
@@ -305,7 +311,7 @@ def _worker_loop(init_dict, task_q, result_q):
             # Applying it on main only (or before the reduce) would leave main's
             # theta and the workers' drifting apart step by step.
             algo._apply_invariant_regularizer()
-            algo._optimizer.step()        # θ (all-reduced) + this block's φ
+            algo._optimizer.step(algo.step_context())        # θ (all-reduced) + this block's φ
             torch.cuda.synchronize(dev)
 
         result_q.put((device_id, variant_grads, frame_losses, frame_data))
@@ -415,6 +421,7 @@ class MultiGPUEngine:
 
         A_kwargs    = self._A.get_init_args()
         config_dict = self._build_config_dict()
+        opt_state   = self._optimizer.state_dict()
         proj_root   = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 
         # The main process doubles as the worker for devices[0]: it computes that
@@ -460,6 +467,7 @@ class MultiGPUEngine:
                 'algo_cls_module': type(self).__module__,
                 'algo_cls_name':   type(self).__name__,
                 'config_dict':     config_dict,
+                'opt_state':       opt_state,
                 'rank':            w,
                 'world_size':      n_gpus,
                 'master_addr':     master_addr,
@@ -613,7 +621,7 @@ class MultiGPUEngine:
             frame_data = {}
             if not self._has_inv:
                 # No-inv (DDS): the per-frame step happens here, like the worker.
-                self._optimizer.step()
+                self._optimizer.step(self.step_context())
                 # Only eps has to travel.  Unlike a worker's frames, main's phi
                 # is already current and on-device after step(), so it skips the
                 # x_tilde GPU->CPU->GPU roundtrip a gather would do; the None
@@ -637,10 +645,10 @@ class MultiGPUEngine:
         per-frame sequence for eval/save/output."""
         # Worker frames' variant grads (main's own block grads are already set).
         # No-inv ranks stepped phi themselves, so there is nothing to fold there.
-        if self._has_inv and self._optimizer.time_variant_grads:
+        if self._has_inv and self._optimizer.get_time_variant_grads():
             for t, g_cpu in all_vgrads.items():
                 if g_cpu is not None:
-                    self._optimizer.time_variant_grads[t] = [g_cpu.to(self.device)]
+                    self._optimizer.set_time_variant_grads(t, [g_cpu.to(self.device)])
 
         if self._has_inv:
             self._last_frame_results = {t: {"loss": all_losses[t]} for t in t_list}
@@ -754,6 +762,6 @@ class MultiGPUEngine:
         # ---- main steps (θ all-reduced + all φ); no-inv already stepped ----
         if self._has_inv:
             self._apply_invariant_regularizer()
-            self._opt_vars = self._optimizer.step()
+            self._opt_vars = self._optimizer.step(self.step_context())
 
         return float(np.mean([all_losses[t] for t in t_list]))

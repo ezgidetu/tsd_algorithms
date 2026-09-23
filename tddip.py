@@ -5,6 +5,7 @@ import torch.optim as optim
 from types import SimpleNamespace
 
 from tsd_algorithms.algo import TSDAlgorithm
+from tsd_algorithms.optim import AdamOptimizer
 
 
 def load_config(path):
@@ -61,10 +62,8 @@ class TDDIPAlgorithm(TSDAlgorithm):
             self.mapping_net = model.MappingNet3D(config).to(self.device)
             self.image_net   = model.Net3D(config).to(self.device)
 
-        optimizer = optim.Adam(
-            list(self.mapping_net.parameters()) + list(self.image_net.parameters()),
-            lr=config.lr,
-        )
+        net_params = list(self.mapping_net.parameters()) + list(self.image_net.parameters())
+        optimizer = AdamOptimizer(net_params, optim.Adam(net_params, lr=config.lr))
 
         super().__init__(
             A, y, optimizer=optimizer, config=config,

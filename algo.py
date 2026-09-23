@@ -1,9 +1,11 @@
+import os
+
 import numpy as np
 import torch
 
 from tomosipo_dynamic.DynamicData import dynamic_data, is_dynamic_data
 from tsd_algorithms.parallel import MultiGPUEngine
-from tsd_algorithms.optim import TSDOptimizer, AdamOptimizer
+from tsd_algorithms.optim import TSDOptimizer, AdamOptimizer, StepContext
 
 
 # ---------------------------------------------------------------------------
@@ -80,6 +82,11 @@ class TSDAlgorithm(MultiGPUEngine):
     # sequence into chunks, "full" means the current chunk).  This is a
     # synchronization constraint, not frame coupling.
     requires_full_batch = False
+
+    # Scalar solver state outside the optimizer and the hidden state that a
+    # checkpoint must carry (e.g. a diffusion method's position in its reverse
+    # trajectory).  Saved and restored by name in save_state / load_state.
+    _checkpoint_attrs = ()
 
     def __init__(
             self,
@@ -233,6 +240,11 @@ class TSDAlgorithm(MultiGPUEngine):
             self._active_frames = list(range(self.T))
             self._sweep_queue = []
             self.epoch = 0
+
+            # Progress of the current run(): which frame chunk, and how many of
+            # its steps are done.  Lets run() continue after load_state.
+            self._chunk_idx = 0
+            self._chunk_step = 0
 
     # ---------- subclass interface ----------
 
@@ -429,6 +441,14 @@ class TSDAlgorithm(MultiGPUEngine):
             return self._A.device_for(t)
         return self._A.device_for(0)   # devices[0], the main device
 
+    def step_context(self):
+        """What the optimizer is lent for one step(), see optim.StepContext.
+
+        Rebuilt per step rather than stored, so an operator swapped mid-run
+        (rebin) is picked up without the optimizer holding a stale reference.
+        """
+        return StepContext(operator=self._A, device_for=self.device_for)
+
     def _move_to_frame_device(self, value, target):
         if isinstance(value, torch.Tensor):
             return value if str(value.device) == target else value.to(target)
@@ -523,7 +543,7 @@ class TSDAlgorithm(MultiGPUEngine):
 
         self._last_frame_results = frame_results
         self._apply_invariant_regularizer()
-        self._opt_vars = self._optimizer.step()
+        self._opt_vars = self._optimizer.step(self.step_context())
 
         losses = [self._frame_result_loss(r) for r in frame_results.values()]
         return sum(losses) / max(1, len(losses))
@@ -715,13 +735,104 @@ class TSDAlgorithm(MultiGPUEngine):
         del frames
 
     def run(self, num_steps):
-        for frames in self._frame_chunks():
+        # After load_state the chunks and steps already done are skipped, so
+        # rerunning the same script continues where the saved run stopped.
+        # config.checkpoint_path with config.checkpoint_every = n saves the
+        # state every n steps.
+        path  = getattr(self._config, 'checkpoint_path', None)
+        every = getattr(self._config, 'checkpoint_every', None)
+        for c, frames in enumerate(self._frame_chunks()):
+            if c < self._chunk_idx:
+                continue
             self._active_frames = frames
-            self._sweep_queue = []
-            self._begin_chunk(frames)
-            for step_num in range(num_steps):
+            if self._chunk_step == 0:
+                self._sweep_queue = []
+                self._begin_chunk(frames)
+            for step_num in range(self._chunk_step, num_steps):
                 self.step(step_num)
+                self._chunk_step = step_num + 1
+                if path is not None and every and self._chunk_step % every == 0:
+                    self.save_state(path)
+            self._chunk_idx, self._chunk_step = c + 1, 0
+        # Finished, so a later run() on this instance starts over, as the
+        # benchmarks rely on (a warm-up run followed by a timed run).
+        self._chunk_idx = 0
         return self.get_x_dyn(), self.get_opt_vars()
+
+    def _check_checkpointable(self):
+        if not self.is_torch:
+            raise NotImplementedError("save_state/load_state support the torch backend only.")
+        if self._dispatches_frames and not self.sums_over_frames:
+            # With no shared parameter each rank keeps its own frames and
+            # advances their hidden state itself, so main never holds the
+            # whole state and a worker would restart its trajectory.
+            raise NotImplementedError(
+                "save_state/load_state are not supported for a multi-GPU run of "
+                "a method without shared parameters (e.g. DDS), run it on one device."
+            )
+
+    def save_state(self, path):
+        """Write everything a resumed run needs into one file at path.
+
+        Parameters, optimizer state, hidden state, the frame schedule and the
+        RNG states, so that on one device a resumed run continues bit for bit.
+        The file is written under a temporary name and then renamed over path,
+        so a run killed while writing still leaves the previous checkpoint.
+        """
+        self._check_checkpointable()
+        state = {
+            'theta':        self.get_time_invariant_params_flat().cpu(),
+            'phi':          self.get_time_variant_params_flat(),
+            'h':            self.get_hidden_state_flat(),
+            'optimizer':    self._optimizer.state_dict(),
+            'attrs':        {k: getattr(self, k) for k in self._checkpoint_attrs},
+            'epoch':        self.epoch,
+            'sweep_queue':  list(self._sweep_queue),
+            'loss_history': list(self.loss_history),
+            'chunk_idx':    self._chunk_idx,
+            'chunk_step':   self._chunk_step,
+            'rng_torch':    torch.get_rng_state(),
+            'rng_cuda':     (torch.cuda.get_rng_state(self.device)
+                             if torch.device(self.device).type == 'cuda' else None),
+            'rng_numpy':    np.random.get_state(),
+        }
+        tmp = f"{path}.tmp"
+        torch.save(state, tmp)
+        os.replace(tmp, path)
+
+    def load_state(self, path):
+        """Restore a checkpoint written by save_state.
+
+        Call it on a freshly built solver, constructed the same way as the
+        saved one (same operator, config and seed), before its first step.
+        Multi-GPU workers do not exist yet at that point, they spawn on the
+        first step and receive the restored state through the one-time sync.
+        """
+        self._check_checkpointable()
+        if self._workers is not None:
+            raise RuntimeError(
+                "load_state must be called before the first multi-GPU step, "
+                "the workers already hold their own copy of the state."
+            )
+        state = torch.load(path, map_location='cpu', weights_only=False)
+        self.set_time_invariant_params_flat(state['theta'])
+        if state['phi'] is not None:
+            self.set_time_variant_params_flat(state['phi'])
+        if state['h'] is not None:
+            self.set_hidden_state_flat(state['h'])
+        if state['optimizer'] is not None:
+            self._optimizer.load_state_dict(state['optimizer'])
+        for k, v in state['attrs'].items():
+            setattr(self, k, v)
+        self.epoch         = state['epoch']
+        self._sweep_queue  = state['sweep_queue']
+        self.loss_history  = state['loss_history']
+        self._chunk_idx    = state['chunk_idx']
+        self._chunk_step   = state['chunk_step']
+        torch.set_rng_state(state['rng_torch'])
+        if state['rng_cuda'] is not None:
+            torch.cuda.set_rng_state(state['rng_cuda'], self.device)
+        np.random.set_state(state['rng_numpy'])
 
     def rebin(self, *args, **kwargs):
         """Change the operator's temporal binning on a live solver.

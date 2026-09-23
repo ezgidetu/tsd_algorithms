@@ -6,7 +6,6 @@ seed: 123
 gpu_num: 0
 save_period: 5
 istest: false
-normalize_by_measurements: true
 
 # (torch.jit.trace/script + torch.jit.save — see helper_scripts/convert_to_torchscript.py
 # for a state_dict -> TorchScript converter). DDSVideoAlgorithm._load_model just

@@ -121,7 +121,7 @@ def _worker_loop_bench(init_dict, task_q, result_q):
             if not has_inv:
                 # Mirrors _mp_worker_fn: no-theta ranks keep their frames and
                 # main collects them once via the 'collect' task.
-                algo._optimizer.step()
+                algo._optimizer.step(algo.step_context())
                 algo.hidden_step(algo.current_state(), frame_results_local)
             else:
                 variant_grads = _variant_grads(algo._optimizer, frame_results_local.keys())
@@ -132,7 +132,7 @@ def _worker_loop_bench(init_dict, task_q, result_q):
                 # Mirrors _mp_worker_fn: every rank adds R_theta locally to the
                 # all-reduced gradient, else main's theta drifts from the workers'.
                 algo._apply_invariant_regularizer()
-                algo._optimizer.step()
+                algo._optimizer.step(algo.step_context())
                 torch.cuda.synchronize(dev)
 
             sub_phase_times = None
@@ -236,7 +236,7 @@ class BenchTSDAlgorithm(TSDAlgorithm):
 
         self._last_frame_results = frame_results
         self._apply_invariant_regularizer()
-        self._opt_vars = self._optimizer.step()
+        self._opt_vars = self._optimizer.step(self.step_context())
         losses = [self._frame_result_loss(q_t) for q_t in frame_results.values()]
         return sum(losses) / max(1, len(losses))
 
@@ -343,7 +343,7 @@ class BenchTSDAlgorithm(TSDAlgorithm):
 
         if self._has_inv:
             self._apply_invariant_regularizer()
-            self._opt_vars = self._optimizer.step()
+            self._opt_vars = self._optimizer.step(self.step_context())
         _t_phase2 = _time.perf_counter()
 
         print(f"[Main] phase1={_t_phase1-_t0:.3f}s  "

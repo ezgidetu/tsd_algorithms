@@ -78,6 +78,7 @@ class DDSAlgorithm(TSDAlgorithm):
     # while Ψ is frame-wise, declared so that swapping in a coupled prior does
     # not silently widen Γ.
     downstream_differentiates_prior_map = False
+    _checkpoint_attrs = ('current_sampling_idx',)   # position in the reverse trajectory
 
     def __init__(self, A, y, config):
         self.config = config
@@ -113,31 +114,14 @@ class DDSAlgorithm(TSDAlgorithm):
         gamma   = float(getattr(config.sampling, "gamma", 1.0))
         cg_iter = int(getattr(config.sampling, "cg_iter", 5))
         x0_bufs = [torch.zeros(vol_shape) for _ in range(A.num_bins)]
-        # gamma_cg compensates TSDAlgorithm.upstream_grads's 2.0/(self.B * M_t)
-        # mean-loss normalization (a convention for gradient-descent optimizers,
-        # not CGOptimizer's proximal formula, which per its own docstring needs
-        # the RAW gradient A_t^T(A_t x_t - y_t)). DDS forces the full batch every
-        # step (requires_full_batch), so self.B == A.num_bins == T; M_t is the
-        # per-frame measurement count (y_t.numel()), uniform across frames for
-        # the standard rebin scheme. gamma_cg belongs ONLY on the rhs
-        # (CGOptimizer.gamma): it cancels B, M_t and the 2 exactly, leaving
-        # rhs = -gamma_user * A_t^T(A_t x_t - y_t), the raw likelihood gradient
-        # that the damped solve (I + gamma_user*A_t^T A_t) delta_t = rhs expects.
-        # The matvec's own (I + lambda*A^T A) identity-vs-data weighting must use
-        # the RAW gamma_user, not gamma_cg -- gamma_cg is B*M_t times larger (a
-        # pure normalization artifact, unrelated to how much to trust the data),
-        # and using it there collapses CG's step size to ~1e-11, freezing the
-        # solve (confirmed empirically: residual unchanged after 20 iterations).
-        # Do not change this scaling without re-deriving both sides.
-        M_t = y[0].numel()
-        gamma_cg = gamma * A.num_bins * M_t
+        # One gamma on both sides of the solve, because grad_scale below hands
+        # CGOptimizer the raw likelihood gradient. The operator reaches the
+        # solve through the StepContext, so nothing is captured here.
         optimizer = CGOptimizer(
             time_variant_params=[[buf] for buf in x0_bufs],
-            matvec_fn=lambda t, x: x + gamma * self._A[t].T(self._A[t](x)),
-            gamma=gamma_cg,
+            gamma=gamma,
             n_iter=cg_iter,
             clamp=(0.0, 1.0),
-            device_fn=lambda t: self.device_for(t),
         )
 
         super().__init__(A, y, optimizer=optimizer, config=config)
@@ -177,6 +161,17 @@ class DDSAlgorithm(TSDAlgorithm):
         return x0, eps_out
 
     # ---------- backbone overrides ----------
+
+    def grad_scale(self, M_t):
+        """Raw likelihood gradient, unscaled, as CGOptimizer's formula expects.
+
+        The 2/B mean-loss factor the base class applies is a gradient-descent
+        convention. CG solves a proximal system instead, and its right hand
+        side and its matvec have to share one gamma, so the gradient reaching
+        it must be A_t^T(A_t x_t - y_t) itself.
+        """
+        del M_t
+        return 1.0
 
     def current_state(self):
         # s = (θ, {φ_t}, {h_t}) per the unifying framework: θ is empty for DDS,

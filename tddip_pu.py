@@ -105,7 +105,14 @@ class TDDIPPUAlgorithm(TDDIPAlgorithm):
         self.B = self._target_B
         self._apply_rebin(self._optimizer.time_variant_params, y=y)
 
+    def _check_checkpointable(self):
+        # T changes mid-run, so a checkpoint would also have to restore the
+        # binning, and this run() does not skip steps already done.
+        raise NotImplementedError("save_state/load_state are not supported for progressive unbinning.")
+
     def run(self, num_steps):
+        if getattr(self._config, 'checkpoint_path', None) is not None:
+            self._check_checkpointable()
         for step_num in range(num_steps):
             if (step_num > 0 and step_num % self.split_every == 0
                     and self.T < self._target_T):

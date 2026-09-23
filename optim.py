@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from typing import Callable, NamedTuple
 
 import numpy as np
 import torch
@@ -15,6 +16,22 @@ def _add_(dst, src):
         dst += src
 
 
+class StepContext(NamedTuple):
+    """What the algorithm lends an optimizer for the duration of one step().
+
+    Most update rules need nothing from it, they only read gradients and write
+    parameters, so GDOptimizer and AdamOptimizer ignore it. A rule that has to
+    evaluate the forward model, such as CGOptimizer's damped solve, reads the
+    operator from here instead of capturing it at construction, so that no
+    optimizer owns the physics between steps.
+
+    Built by TSDAlgorithm.step_context().
+    """
+
+    operator:   object                    # A, indexed per frame as operator[t]
+    device_for: Callable[[int], object]   # maps a frame index to its device
+
+
 # ---------------------------------------------------------------------------
 # TSDOptimizer base
 # ---------------------------------------------------------------------------
@@ -25,9 +42,13 @@ class TSDOptimizer(ABC):
     Manages time-invariant parameters θ (shared across frames) and
     time-variant parameters {φ_t} (one set per frame).
 
-    Subclasses implement step() and, if gradient accumulation differs from
+    Subclasses implement step(ctx) and, if gradient accumulation differs from
     the default explicit-buffer approach, override accumulate_grad() and
     get_time_invariant_grads().
+
+    step() takes a StepContext rather than the optimizer holding what it needs
+    from construction onward. Anything an update rule needs from the algorithm
+    is handed over for the duration of the call and not retained.
     """
 
     def __init__(self, time_invariant_params, time_variant_params):
@@ -41,6 +62,18 @@ class TSDOptimizer(ABC):
     def get_time_invariant_grads(self):
         """Return invariant gradients. Autograd-based subclasses return p.grad instead."""
         return self.time_invariant_grads
+
+    def get_time_variant_grads(self):
+        """Return the per-frame gradient lists. Autograd-based subclasses read
+        p.grad instead. Mirror of get_time_invariant_grads so both parameter
+        slots expose the same seam to the multi-GPU engine."""
+        return self.time_variant_grads
+
+    def set_time_variant_grads(self, t, grads_list):
+        """Install externally supplied gradients for frame t's parameters, used
+        by the multi-GPU engine when it folds a worker block's per-frame grads
+        into the main process. Autograd-based subclasses write p.grad instead."""
+        self.time_variant_grads[t] = list(grads_list)
 
     def zero_grad(self):
         self.time_invariant_grads = [None] * len(self.time_invariant_params)
@@ -83,8 +116,15 @@ class TSDOptimizer(ABC):
                     else:
                         _add_(g_list[j], gi)
 
+    def state_dict(self):
+        """Internal state carried between steps, None when there is none (GD, CG)."""
+        return None
+
+    def load_state_dict(self, state):
+        del state
+
     @abstractmethod
-    def step(self):
+    def step(self, ctx=None):
         raise NotImplementedError
 
 
@@ -101,7 +141,8 @@ class GDOptimizer(TSDOptimizer):
         self.lrinv = float(learning_rate_inv)
         self.lrvar = float(learning_rate_var)
 
-    def step(self):
+    def step(self, ctx=None):
+        del ctx   # a plain gradient step needs nothing from the algorithm
         # Fused in-place updates (param.add_(g, alpha=-lr)) avoid allocating a
         # full-size `lr * g` temporary — critical at 512^3 where that temporary
         # is 512 MiB per invariant param.
@@ -127,39 +168,48 @@ class AdamOptimizer(TSDOptimizer):
     that don't come from autograd.
     """
 
-    def __init__(self, nn_params: list, adam):
-        super().__init__(time_invariant_params=nn_params, time_variant_params=[])
+    def __init__(self, time_invariant_params: list, adam, time_variant_params=()):
+        super().__init__(time_invariant_params=time_invariant_params,
+                         time_variant_params=time_variant_params)
         self._adam = adam
 
     @classmethod
     def from_optimizer(cls, opt):
-        """Build from any torch.optim.Optimizer by extracting param_groups."""
+        """Build from any torch.optim.Optimizer by extracting param_groups.
+
+        Every param is treated as time-invariant. A method with learnable
+        per-frame parameters constructs AdamOptimizer directly and passes
+        time_variant_params, with the same param_groups still holding both.
+        """
         params = [p for group in opt.param_groups for p in group['params']]
         return cls(params, opt)
 
     def get_time_invariant_grads(self):
         return [p.grad for p in self.time_invariant_params]
 
+    def get_time_variant_grads(self):
+        return [[p.grad for p in p_list] for p_list in self.time_variant_params]
+
+    def set_time_variant_grads(self, t, grads_list):
+        for p, g in zip(self.time_variant_params[t], grads_list):
+            if g is None:
+                continue
+            g = g if _is_tensor(g) else torch.as_tensor(g, dtype=p.dtype, device=p.device)
+            if p.grad is None:
+                p.grad = g.clone()
+            else:
+                p.grad.add_(g)
+
     def zero_grad(self, set_to_none=True):
         self._adam.zero_grad(set_to_none=set_to_none)
         self.time_invariant_grads = [None] * len(self.time_invariant_params)
-        self.time_variant_grads   = []
+        self.time_variant_grads   = [None] * self.T
 
     def accumulate_grad(self, t, grads_invariant, grads_variant):
         # Autograd accumulates p.grad from backward(). Additional gradient
-        # terms (e.g. R_theta) are added directly to p.grad here.
-        # time_variant_params is always [] (see __init__), so there is nowhere
-        # to put a per-frame gradient — fail loudly instead of silently
-        # dropping it (e.g. a plain identity prior_map + AdamOptimizer combo
-        # would otherwise never update phi_t).
-        if any(g is not None for g in grads_variant):
-            raise NotImplementedError(
-                f"AdamOptimizer has no time-variant parameters and cannot "
-                f"apply the per-frame gradient produced for frame {t}. Use "
-                "GDOptimizer (or another TSDOptimizer with time-variant "
-                "support) for algorithms/regularizers that update per-frame "
-                "parameters."
-            )
+        # terms that do not come from autograd (e.g. R_theta, or a variant
+        # regularizer on phi_t) are added directly to p.grad here, the same
+        # way for both parameter slots.
         for p, g in zip(self.time_invariant_params, grads_invariant):
             if g is None:
                 continue
@@ -169,32 +219,67 @@ class AdamOptimizer(TSDOptimizer):
             else:
                 p.grad.add_(g)
 
-    def step(self):
+        if not grads_variant:
+            return
+        for p, g in zip(self.time_variant_params[t], grads_variant):
+            if g is None:
+                continue
+            if p.grad is None:
+                p.grad = (g.clone() if _is_tensor(g)
+                          else torch.as_tensor(g, dtype=p.dtype, device=p.device))
+            else:
+                p.grad.add_(g)
+
+    def state_dict(self):
+        # On the host, so it can be written to disk and pickled to a spawned
+        # worker.  load_state_dict moves it back onto each parameter's device.
+        sd = self._adam.state_dict()
+        sd['state'] = {k: {n: v.detach().cpu() if _is_tensor(v) else v
+                           for n, v in s.items()}
+                       for k, s in sd['state'].items()}
+        return sd
+
+    def load_state_dict(self, state):
+        self._adam.load_state_dict(state)
+
+    def step(self, ctx=None):
+        del ctx   # the wrapped torch optimizer needs nothing from the algorithm
         self._adam.step()
-        return self.time_invariant_params, []
+        return self.time_invariant_params, self.time_variant_params
 
 
 class CGOptimizer(TSDOptimizer):
     """Per-frame conjugate gradient solver for diffusion-based methods (DDS).
 
     The per-frame parameter phi_t = time_variant_params[t][0] holds the clean
-    proxy x̂^(0|τ) on entry (written by prior_map).  Given the upstream gradient
-    g_t in time_variant_grads[t][0], it solves
-        (I + γ A_t^T A_t) δ_t = -(γ/2) g_t
+    proxy x̂^(0|τ) on entry (written by prior_map).  Given the RAW likelihood
+    gradient g_t = A_t^T(A_t x_t - y_t) in time_variant_grads[t][0], it solves
+        (I + γ A_t^T A_t) δ_t = -γ g_t
     and writes the corrected x̃_t = x̂_t + δ_t back into phi_t in place.
+
+    Raw means unscaled.  An algorithm driving this optimizer must hand over
+    A_t^T(A_t x_t - y_t) itself, which TSDAlgorithm does when its grad_scale
+    returns 1.0.  The 2/B mean-loss factor that a gradient-descent rule
+    expects is not part of this proximal formula, and leaving it in would
+    force both sides of the solve to agree on cancelling it back out.
+
+    A_t arrives in the StepContext at every step rather than being captured at
+    construction, so this optimizer holds no operator between steps.
     """
 
-    def __init__(self, time_variant_params, matvec_fn, gamma, n_iter=10,
-                 tol=0.0, device_fn=None, clamp=None):
+    def __init__(self, time_variant_params, gamma, n_iter=10, tol=0.0,
+                 clamp=None):
         super().__init__(time_invariant_params=[], time_variant_params=time_variant_params)
-        self.matvec_fn = matvec_fn
-        self.gamma     = float(gamma)
-        self.n_iter    = int(n_iter)
-        self.tol       = float(tol)
-        self.device_fn = device_fn
-        self.clamp     = clamp
+        self.gamma  = float(gamma)
+        self.n_iter = int(n_iter)
+        self.tol    = float(tol)
+        self.clamp  = clamp
 
-    def step(self):
+    def step(self, ctx=None):
+        if ctx is None:
+            raise ValueError(
+                "CGOptimizer.step needs a StepContext carrying the forward "
+                "operator. TSDAlgorithm supplies one through step_context().")
         with torch.no_grad():
             for t in range(self.T):
                 if self.time_variant_grads[t] is None:
@@ -203,22 +288,22 @@ class CGOptimizer(TSDOptimizer):
                 if g_t is None:
                     continue
                 target = self.time_variant_params[t][0]   # phi_t = x̂_t (warm start)
-                x0 = target
-                if self.device_fn is not None:
-                    dev = self.device_fn(t)
-                    # Normally a no-op: the backbone places phi_t on the device
-                    # the frame runs on (frame_state_residency), so there is
-                    # nothing to move.  It only copies for a method that keeps
-                    # its state on the host, and then it is blocking on purpose,
-                    # because a plain (non-pinned) CPU tensor can still have a
-                    # transfer in flight when the next frame's GPU work reuses
-                    # the same memory, silently corrupting phi_t.
-                    if str(x0.device) != str(dev):
-                        x0 = x0.to(dev)
-                    if str(g_t.device) != str(dev):
-                        g_t = g_t.to(dev)
-                rhs    = -(self.gamma / 2.0) * g_t
-                matvec = lambda x, t=t: self.matvec_fn(t, x)
+                x0  = target
+                dev = ctx.device_for(t)
+                # Normally a no-op: the backbone places phi_t on the device
+                # the frame runs on (frame_state_residency), so there is
+                # nothing to move.  It only copies for a method that keeps
+                # its state on the host, and then it is blocking on purpose,
+                # because a plain (non-pinned) CPU tensor can still have a
+                # transfer in flight when the next frame's GPU work reuses
+                # the same memory, silently corrupting phi_t.
+                if str(x0.device) != str(dev):
+                    x0 = x0.to(dev)
+                if str(g_t.device) != str(dev):
+                    g_t = g_t.to(dev)
+                A_t    = ctx.operator[t]
+                rhs    = -self.gamma * g_t
+                matvec = lambda x, A_t=A_t: x + self.gamma * A_t.T(A_t(x))
                 delta  = self._cg(matvec, rhs)
                 x_new  = x0 + delta
                 if self.clamp is not None:
