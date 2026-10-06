@@ -26,8 +26,8 @@ sampling:
 
 # Clip length of the video model. Ψ is a windowed map whose chunk is one clip,
 # so a movie longer than the clip is swept in clip-sized chunks and a movie no
-# longer than it is the single-chunk case. Chunks are temporally coupled via
-# the shared DDIM noise seeds, and with several devices they are assigned in
-# whole chunks, one or more per device.
+# longer than it is the single-chunk case. Chunks are not coupled to each
+# other. With several devices they are assigned in whole chunks, one or more
+# per device.
 # temporal_chunk_size: 32     # defaults to the shipped model's clip length
 # temporal_radius: 0          # chunks do not overlap

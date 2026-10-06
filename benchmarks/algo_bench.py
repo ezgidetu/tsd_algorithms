@@ -121,7 +121,7 @@ def _worker_loop_bench(init_dict, task_q, result_q):
             if not has_inv:
                 # Mirrors _mp_worker_fn: no-theta ranks keep their frames and
                 # main collects them once via the 'collect' task.
-                algo._optimizer.step(algo.step_context())
+                algo._step_optimizer()
                 algo.hidden_step(algo.current_state(), frame_results_local)
             else:
                 variant_grads = _variant_grads(algo._optimizer, frame_results_local.keys())
@@ -132,7 +132,7 @@ def _worker_loop_bench(init_dict, task_q, result_q):
                 # Mirrors _mp_worker_fn: every rank adds R_theta locally to the
                 # all-reduced gradient, else main's theta drifts from the workers'.
                 algo._apply_invariant_regularizer()
-                algo._optimizer.step(algo.step_context())
+                algo._step_optimizer()
                 torch.cuda.synchronize(dev)
 
             sub_phase_times = None
@@ -178,22 +178,47 @@ class BenchTSDAlgorithm(TSDAlgorithm):
     def _dc_split_timed(self, t, x_t, aux_t, state):
         """Run one frame's Γ with separate upstream/downstream CUDA timing.
 
-        Mirrors TSDAlgorithm.data_consistency_map's default frame-wise body
-        (upstream_grads → downstream_grads → loss) so the breakdown can show the
-        likelihood gradient (upstream) vs. the gradient routing (downstream)
-        separately.  Returns (frame_result, (eu0, eu1), (ed0, ed1)).
+        Calls data_consistency_map rather than reimplementing its body, so a
+        method that augments the frame result keeps that augmentation
+        (DDS-video attaches eps here, and its hidden_step needs it).
+
+        The two halves are timed by binding a wrapper over each on the
+        instance for the duration of the call.  The wrapper closes over the
+        bound method the MRO actually resolves to, so whichever class supplies
+        downstream_grads is the one that gets timed, including a bench
+        subclass that reimplements it instead of delegating
+        (BenchMIRTAlgorithm does exactly that).  Timing inside an override
+        would be silently skipped in that case.
+
+        All four events are recorded once up front, so a Γ that never calls
+        one of the halves reads as zero for it rather than raising on an
+        unrecorded event.  Returns (frame_result, (eu0, eu1), (ed0, ed1)).
         """
-        eu0 = torch.cuda.Event(enable_timing=True)
-        eu1 = torch.cuda.Event(enable_timing=True)
-        eu0.record()
-        pred_t, grad_x_t = self.upstream_grads(x_t, t)
-        eu1.record()
-        ed0 = torch.cuda.Event(enable_timing=True)
-        ed1 = torch.cuda.Event(enable_timing=True)
-        ed0.record()
-        self.downstream_grads(x_t, grad_x_t, t)
-        ed1.record()
-        return {"loss": self.data_loss(pred_t, t)}, (eu0, eu1), (ed0, ed1)
+        ev = tuple(torch.cuda.Event(enable_timing=True) for _ in range(4))
+        for e in ev:
+            e.record()
+
+        up_fn, down_fn = self.upstream_grads, self.downstream_grads
+
+        def timed_up(*a, **k):
+            ev[0].record()
+            out = up_fn(*a, **k)
+            ev[1].record()
+            return out
+
+        def timed_down(*a, **k):
+            ev[2].record()
+            out = down_fn(*a, **k)
+            ev[3].record()
+            return out
+
+        self.upstream_grads   = timed_up      # instance attrs shadow the class
+        self.downstream_grads = timed_down
+        try:
+            frame_result = self.data_consistency_map(t, x_t, aux_t, state)
+        finally:
+            del self.upstream_grads, self.downstream_grads
+        return frame_result, (ev[0], ev[1]), (ev[2], ev[3])
 
     def _single_gpu_batch(self, t_list):
         """Override: add CUDA event timing around each sub-phase."""
@@ -209,6 +234,7 @@ class BenchTSDAlgorithm(TSDAlgorithm):
         bench = getattr(self, '_bench_enabled', False)
         _ev = [] if bench else None
         frame_results = {}
+
         for t in t_list:
             if not bench:
                 state = self.current_state()
@@ -236,7 +262,7 @@ class BenchTSDAlgorithm(TSDAlgorithm):
 
         self._last_frame_results = frame_results
         self._apply_invariant_regularizer()
-        self._opt_vars = self._optimizer.step(self.step_context())
+        self._opt_vars = self._step_optimizer()
         losses = [self._frame_result_loss(q_t) for q_t in frame_results.values()]
         return sum(losses) / max(1, len(losses))
 
@@ -260,13 +286,26 @@ class BenchTSDAlgorithm(TSDAlgorithm):
             lo, hi = chunk[0], chunk[-1]
             halo = [t for t in range(lo - R, hi + R + 1) if 0 <= t < self.T]
             proxies = {}
-            for t in halo:
+            if self.prior_map_temporal_scope != 'frame-wise':
+                # Mirrors TSDAlgorithm._windowed_batch: a coupled Ψ scores the
+                # chunk in one call and cannot be asked for one frame at a
+                # time, so it is timed once per chunk rather than per frame.
                 e0 = torch.cuda.Event(enable_timing=True)
                 e1 = torch.cuda.Event(enable_timing=True)
                 e0.record()
-                proxies[t] = self._prior_map_for_frame(t, requires_grad=True, state=state)
+                proxies = self.prior_map(halo, state=state, requires_grad=True)
                 e1.record()
                 psi_ev.append((e0, e1))
+                proxies = {t: (self._move_to_frame_device(x_t, self.device_for(t)), aux_t)
+                           for t, (x_t, aux_t) in proxies.items()}
+            else:
+                for t in halo:
+                    e0 = torch.cuda.Event(enable_timing=True)
+                    e1 = torch.cuda.Event(enable_timing=True)
+                    e0.record()
+                    proxies[t] = self._prior_map_for_frame(t, requires_grad=True, state=state)
+                    e1.record()
+                    psi_ev.append((e0, e1))
             for t, (x_t, _) in proxies.items():
                 self._x_cache[t] = x_t.detach() if isinstance(x_t, torch.Tensor) else x_t
             for t in chunk:
@@ -290,8 +329,10 @@ class BenchTSDAlgorithm(TSDAlgorithm):
         """Override: one-step SPMD all-reduce, timed.
 
         phase1 = main's block compute (workers compute concurrently);
-        reduce  = the θ-grad all_reduce (includes the worker-compute tail it
-                  synchronises on);  phase2 = variant-grad gather + main step.
+        reduce  = queuing the θ-grad all_reduce only, NCCL returns before the
+                  transfer runs;  phase2 = waiting for every worker's result,
+                  the all_reduce transfer itself, variant-grad gather and main
+                  step.
         """
         import torch.distributed as dist
         meta          = self._worker_meta
@@ -343,7 +384,7 @@ class BenchTSDAlgorithm(TSDAlgorithm):
 
         if self._has_inv:
             self._apply_invariant_regularizer()
-            self._opt_vars = self._optimizer.step(self.step_context())
+            self._opt_vars = self._step_optimizer()
         _t_phase2 = _time.perf_counter()
 
         print(f"[Main] phase1={_t_phase1-_t0:.3f}s  "
@@ -371,4 +412,25 @@ class BenchTSDAlgorithm(TSDAlgorithm):
             bt = getattr(self, '_bench_timings', None)
             if bt is not None:
                 bt['hidden_step'].append(_time.perf_counter() - _bt)
+        return out
+
+    def _step_optimizer(self):
+        """Override: time the optimizer's update, Γ's second half.
+
+        Timed for every method rather than only where it happens to be
+        expensive.  A gradient rule spends one fused add here and a proximal
+        rule spends a whole inner solve, and the bar is what makes that
+        visible side by side.  Overriding the backbone's seam catches every
+        path, including the windowed one that runs through the production
+        _single_gpu_batch.
+        """
+        bench = getattr(self, '_bench_enabled', False)
+        if bench:
+            _bt = _time.perf_counter()
+        out = super()._step_optimizer()
+        if bench:
+            torch.cuda.synchronize(self.device)
+            bt = getattr(self, '_bench_timings', None)
+            if bt is not None:
+                bt['optimizer_step'].append(_time.perf_counter() - _bt)
         return out

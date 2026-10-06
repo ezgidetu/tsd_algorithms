@@ -14,17 +14,18 @@ configure.
 
 Only Psi (prior_map) is coupled. The data-consistency map Gamma and the
 hidden step H stay frame-wise: Gamma runs its M-step CG update independently
-per frame, and H advances every x_t^(tau_k) -> x_t^(tau_{k+1}) by DDIM with
-the same (tau_k, tau_{k+1}) pair for all t (requires_full_batch keeps every
-hidden state on the same tau_k). This module implements exactly that split,
+per frame, and H advances each active x_t^(tau_k) -> x_t^(tau_{k+1}) by DDIM,
+reading tau_k from that frame's own clock (frame_clock), so frames left out of
+an iteration simply wait. This module implements exactly that split,
 importing only the generic building blocks (TSDAlgorithm, CGOptimizer) that
 mirt.py/tddip.py also import — nothing from dds.py.
 
 When T exceeds the model's clip length (or VRAM), set
 ``config.max_active_frames`` to the clip length: run() then solves the
-sequence in contiguous chunks, each replaying the full reverse trajectory
-with identical per-step noise draws (deterministic from (seed, step)) —
-that shared stochasticity is what couples the chunks temporally.
+sequence in contiguous chunks, each replaying the full reverse trajectory.
+The noise is keyed by (seed, step, frame), so different chunks draw
+different noise and are not coupled to each other. Cross-chunk coupling is
+not implemented.
 
 Model contract (see DDSVideoAlgorithm._load_model / ._denoise_video):
     x_5d = x.unsqueeze(0).permute(0, 2, 1, 3, 4)   # (T,C,H,W) -> (1,C,T,H,W)
@@ -109,7 +110,8 @@ def dds_video(A, y, config_path=None, config=None, x_gt=None, solver=None):
         solver = DDSVideoAlgorithm(A, y, config)
 
     if not getattr(config, "istest", False):
-        recon, _ = solver.run(solver.num_sampling_steps)
+        # Every frame takes num_sampling_steps reverse steps, |B| frames per iteration.
+        recon, _ = solver.run(solver.num_sampling_steps * -(-solver.T // solver.B))
         return (recon, solver) if new_solver else recon
 
     recon, metrics = solver.evaluate(x_gt)
@@ -117,7 +119,6 @@ def dds_video(A, y, config_path=None, config=None, x_gt=None, solver=None):
 
 
 class DDSVideoAlgorithm(TSDAlgorithm):
-    requires_full_batch = True             # every hidden state must share the same τ_k
     # Ψ scores a clip jointly, so it reaches past its own frame but never needs
     # the whole sequence: that is the windowed scope, with the clip length as the
     # chunk size, declared exactly as a temporal regularizer declares its own.
@@ -132,7 +133,7 @@ class DDSVideoAlgorithm(TSDAlgorithm):
     # Without this the conservative default would widen Γ to global as well and
     # serialize a data-consistency step that is genuinely frame-wise.
     downstream_differentiates_prior_map = False
-    _checkpoint_attrs = ('current_sampling_idx',)   # position in the reverse trajectory
+    _checkpoint_attrs = ('frame_clock',)   # each frame's position in the reverse trajectory
 
     def __init__(self, A, y, config):
         self.config = config
@@ -148,12 +149,13 @@ class DDSVideoAlgorithm(TSDAlgorithm):
         self.num_sampling_steps = len(self.time_pairs)
 
         self.eta = float(getattr(config.sampling, "eta", 0.0))
-        self.current_sampling_idx = 0
-        # Deterministic per-step noise, keyed only by (seed, step) — h is one
-        # (T,*vol) tensor drawn in a single call, so every element already
-        # gets its own independent sample; no per-frame key is needed. Fixing
-        # the seed per step is what makes max_active_frames chunk replays
-        # (_begin_chunk) share identical draws, which is what couples chunks.
+        # Reverse steps taken by each frame.  A frame advances only when it is
+        # in the active set, so the schedule never needs every frame at once.
+        self.frame_clock = np.zeros(A.num_bins, dtype=np.int64)
+        # Deterministic noise keyed by (seed, step, frame), so a rank draws only
+        # the frames it owns and the values do not depend on the device count.
+        # The key includes the global frame index, so chunks draw different
+        # noise and are not coupled through it.
         self._noise_seed = int(getattr(config, "seed", 0))
 
         vol_shape = tuple(A.domain_shape)[1:]
@@ -183,6 +185,9 @@ class DDSVideoAlgorithm(TSDAlgorithm):
         )
 
         super().__init__(A, y, optimizer=optimizer, config=config)
+        if self.B < self.T and self.B % self.temporal_chunk_size:
+            raise ValueError(f"The prior scores whole clips of {self.temporal_chunk_size} frames, "
+                             f"so the active set size must be a multiple of it, got {self.B}.")
 
         self.model = self._load_model(config)
 
@@ -252,9 +257,10 @@ class DDSVideoAlgorithm(TSDAlgorithm):
         state = state if state is not None else self.current_state()
         t_list = list(t_list)
         h = state.h[t_list].to(self.device, non_blocking=True)   # (|B|, *vol)
-        if self.current_sampling_idx >= self.num_sampling_steps:
+        k = int(self.frame_clock[t_list[0]])   # a clip's frames always step together
+        if k >= self.num_sampling_steps:
             return {t: (h[i], None) for i, t in enumerate(t_list)}
-        tau, _ = self.time_pairs[self.current_sampling_idx]
+        tau, _ = self.time_pairs[k]
         x0, eps = self._denoise_video(h, tau)
         for i, t in enumerate(t_list):
             state.phi[t][0].copy_(x0[i].detach())   # φ_t ← x̂_t; CG refines in place
@@ -270,49 +276,49 @@ class DDSVideoAlgorithm(TSDAlgorithm):
     def hidden_step(self, state, frame_results):
         """DDIM: advance h_t = x_t^(τ_k) → x_t^(τ_{k+1}) for every active frame.
 
-        One noise tensor is drawn for the whole hidden state (every element
-        independent, like any single-image sampler's own (C,H,W) draw) — Ψ's
-        cross-frame attention already supplies the temporal coupling, so
-        frames don't additionally need to share a noise realization.
+        Each frame draws its own independent noise, like any single-image
+        sampler's own (C,H,W) draw.  Ψ's cross-frame attention already supplies
+        the temporal coupling, so frames don't additionally need to share a
+        noise realization.
         """
-        _, j = self.time_pairs[self.current_sampling_idx]
-        if j >= 0:
-            alpha = self.alphas_cumprod[j].to(self.device)
-            a, b  = alpha.sqrt(), (1.0 - alpha).sqrt()
-            if self.eta > 0.0:
-                # Drawn at full sequence shape so every rank sees the same values
-                # a single device would, then only this rank's frames are moved:
-                # at four devices that is a quarter of the traffic, same numbers.
-                noise_all = self._step_noise(state.h.shape, state.h.dtype)
-                local     = sorted(frame_results)
-                noise     = noise_all[local].to(self.device, non_blocking=True)
-                noise_at  = {t: i for i, t in enumerate(local)}
         for t, result in frame_results.items():
+            k = int(self.frame_clock[t])
+            if k >= self.num_sampling_steps:
+                continue
+            _, j = self.time_pairs[k]
             x_tilde = state.phi[t][0].to(self.device, non_blocking=True)
             if j >= 0:
+                alpha = self.alphas_cumprod[j].to(self.device)
+                a, b  = alpha.sqrt(), (1.0 - alpha).sqrt()
                 if self.eta > 0.0:
-                    x_tilde = a * (x_tilde * 2.0 - 1.0) + b * (self.eta * noise[noise_at[t]] + (1.0 - self.eta**2)**0.5 * result["eps"])
+                    noise = self._step_noise(state.h[t].shape, state.h.dtype, t)
+                    noise = noise.to(self.device, non_blocking=True)
+                    x_tilde = a * (x_tilde * 2.0 - 1.0) + b * (self.eta * noise + (1.0 - self.eta**2)**0.5 * result["eps"])
                 else:
                     x_tilde = a * (x_tilde * 2.0 - 1.0) + b * result["eps"]
             state.h[t].copy_(x_tilde.detach())
-        self.current_sampling_idx += 1
+            self.frame_clock[t] += 1
         return self.current_state()
 
-    def _step_noise(self, shape, dtype):
-        g = torch.Generator().manual_seed(self._noise_seed + self.current_sampling_idx)
+    def _step_noise(self, shape, dtype, t):
+        # Host generator, so the values match on every device.
+        offset = int(self.frame_clock[t]) * self.T + t
+        g = torch.Generator().manual_seed(self._noise_seed + offset)
         return torch.randn(shape, dtype=dtype, generator=g)
 
     def _begin_chunk(self, frames):
-        # Each chunk replays the full reverse trajectory; resetting the step
-        # counter is what makes _step_noise reproduce the same draws per
-        # chunk (the shared stochasticity that couples chunks temporally).
-        del frames
-        self.current_sampling_idx = 0
+        # Each chunk replays the full reverse trajectory, so its frames' clocks
+        # restart. Its frames still draw their own noise in _step_noise, so
+        # chunks stay uncoupled.
+        self.frame_clock[np.asarray(frames, dtype=np.int64)] = 0
 
     def step(self, step_num=None):
-        if self.current_sampling_idx >= self.num_sampling_steps:
+        if self._trajectory_done():
             return 0.0, self._select_indices()
-        return super().step(step_num if step_num is not None else self.current_sampling_idx)
+        return super().step(step_num if step_num is not None else int(self.frame_clock.min()))
+
+    def _trajectory_done(self):
+        return int(self.frame_clock[np.asarray(self._active_frames, dtype=np.int64)].min()) >= self.num_sampling_steps
 
     def set_eval_mode(self):
         if self.model is not None:
@@ -320,4 +326,4 @@ class DDSVideoAlgorithm(TSDAlgorithm):
 
     def log_status(self, step, loss):
         if step % getattr(self._config, "save_period", 20) == 0:
-            print(f"[dds_video] Step {step}, diffusion {self.current_sampling_idx}/{self.num_sampling_steps}, loss={loss:.6f}")
+            print(f"[dds_video] Step {step}, diffusion {int(self.frame_clock.min())}/{self.num_sampling_steps}, loss={loss:.6f}")

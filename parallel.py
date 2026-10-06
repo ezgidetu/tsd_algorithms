@@ -31,6 +31,7 @@ from multiprocessing.shared_memory import SharedMemory
 from types import SimpleNamespace
 import torch.multiprocessing as _mp
 import torch.distributed as dist
+import contextlib
 import importlib
 import inspect
 import os
@@ -298,7 +299,7 @@ def _worker_loop(init_dict, task_q, result_q):
             # Returning them every step instead made the traffic grow with the
             # device count while the compute per rank shrank, which turned the
             # speedup over past two devices.
-            algo._optimizer.step(algo.step_context())
+            algo._step_optimizer()
             algo.hidden_step(algo.current_state(), frame_results)
         else:
             variant_grads = _variant_grads(algo._optimizer, frame_results.keys())
@@ -311,7 +312,7 @@ def _worker_loop(init_dict, task_q, result_q):
             # Applying it on main only (or before the reduce) would leave main's
             # theta and the workers' drifting apart step by step.
             algo._apply_invariant_regularizer()
-            algo._optimizer.step(algo.step_context())        # θ (all-reduced) + this block's φ
+            algo._step_optimizer()        # θ (all-reduced) + this block's φ
             torch.cuda.synchronize(dev)
 
         result_q.put((device_id, variant_grads, frame_losses, frame_data))
@@ -424,11 +425,12 @@ class MultiGPUEngine:
         opt_state   = self._optimizer.state_dict()
         proj_root   = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 
-        # The main process doubles as the worker for devices[0]: it computes that
-        # GPU's frame block in-process (no separate worker there), so device 0
-        # holds one solver instead of main + worker.  A single-device operator
-        # drives main's local FP/BP (self._A stays multi-device for dispatch).
-        frame_lists   = self._assign_frames(T, n_gpus)
+        # Which rank computes which frames was dealt once at init and recorded
+        # on the operator, so it is read back rather than re-derived here.
+        # The main process doubles as rank 0: it computes devices[0]'s block
+        # in-process through a single-device operator, built exactly the way
+        # each worker builds its own (see _as_rank0).
+        frame_lists   = self._A.frame_lists()
         self._A_local = type(self._A)(**A_kwargs, devices=[devices[0]])
         self._has_inv = inv_numel > 0
 
@@ -604,9 +606,7 @@ class MultiGPUEngine:
         """
         block  = set(block_frames)
         frames = [t for t in t_list if t in block]   # this rank's share of the batch
-        A_saved = self._A
-        self._A = self._A_local
-        try:
+        with self._as_rank0():
             self._optimizer.zero_grad()
             state = self.current_state()
             if windowed:
@@ -621,7 +621,7 @@ class MultiGPUEngine:
             frame_data = {}
             if not self._has_inv:
                 # No-inv (DDS): the per-frame step happens here, like the worker.
-                self._optimizer.step(self.step_context())
+                self._step_optimizer()
                 # Only eps has to travel.  Unlike a worker's frames, main's phi
                 # is already current and on-device after step(), so it skips the
                 # x_tilde GPU->CPU->GPU roundtrip a gather would do; the None
@@ -634,11 +634,25 @@ class MultiGPUEngine:
                 # (main never receives them back), but main advances the whole
                 # sequence once in TSDAlgorithm.step, after every rank's phi and
                 # eps have been folded in.  Advancing main's own block here too
-                # would double-increment DDS's current_sampling_idx, skipping a
+                # would double-increment DDS's frame_clock, skipping a
                 # tau level and desynchronizing _ddim_noise from the workers.
-        finally:
-            self._A = A_saved
         return g_inv, losses, frame_data
+
+    @contextlib.contextmanager
+    def _as_rank0(self):
+        """Run a block as rank 0's worker.
+
+        Every worker holds a single-device operator for its own GPU and does
+        all its work there, including the neighbour frames it generates as a
+        halo.  Inside this block the main process does the same for
+        devices[0].  Outside it, self._A is the full operator again, which is
+        what dispatch, routing and a mid-run rebin act on.
+        """
+        saved, self._A = self._A, self._A_local
+        try:
+            yield
+        finally:
+            self._A = saved
 
     def _fold_worker_results(self, t_list, all_vgrads, all_losses, all_frame_data):
         """Fold the workers' returns into main's state so it holds the full
@@ -762,6 +776,6 @@ class MultiGPUEngine:
         # ---- main steps (θ all-reduced + all φ); no-inv already stepped ----
         if self._has_inv:
             self._apply_invariant_regularizer()
-            self._opt_vars = self._optimizer.step(self.step_context())
+            self._opt_vars = self._step_optimizer()
 
         return float(np.mean([all_losses[t] for t in t_list]))

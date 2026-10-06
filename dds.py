@@ -65,7 +65,8 @@ def dds(A, y, config_path=None, config=None, x_gt=None, solver=None):
         solver = DDSAlgorithm(A, y, config)
 
     if not getattr(config, "istest", False):
-        recon, _ = solver.run(solver.num_sampling_steps)
+        # Every frame takes num_sampling_steps reverse steps, |B| frames per iteration.
+        recon, _ = solver.run(solver.num_sampling_steps * -(-solver.T // solver.B))
         return (recon, solver) if new_solver else recon
 
     recon, metrics = solver.evaluate(x_gt)
@@ -73,12 +74,11 @@ def dds(A, y, config_path=None, config=None, x_gt=None, solver=None):
 
 
 class DDSAlgorithm(TSDAlgorithm):
-    requires_full_batch = True  # all hidden states must share the same τ_k
     # Γ runs CG on the clean per-frame parameter, never through Ψ.  No effect
     # while Ψ is frame-wise, declared so that swapping in a coupled prior does
     # not silently widen Γ.
     downstream_differentiates_prior_map = False
-    _checkpoint_attrs = ('current_sampling_idx',)   # position in the reverse trajectory
+    _checkpoint_attrs = ('frame_clock',)   # each frame's position in the reverse trajectory
 
     def __init__(self, A, y, config):
         self.config = config
@@ -96,10 +96,12 @@ class DDSAlgorithm(TSDAlgorithm):
         self.model_batch_size = int(getattr(config.sampling, "model_batch_size", 1))
         self.shared_noise     = bool(getattr(config.sampling, "shared_noise", True))
         self.eta              = float(getattr(config.sampling, "eta", 0.0))
-        self.current_sampling_idx = 0
+        # Reverse steps taken by each frame.  A frame advances only when it is
+        # in the active set, so the schedule never needs every frame at once.
+        self.frame_clock = np.zeros(A.num_bins, dtype=np.int64)
         # Base seed for deterministic DDIM noise (eta>0): main and every worker
-        # derive identical noise from (seed, step[, frame]) so synchronized
-        # hidden states stay consistent across processes.
+        # derive identical noise from (seed, step[, frame]), the step being the
+        # frame's own clock, so frames at the same step share a shared draw.
         self._noise_seed = int(getattr(config, "seed", 0))
 
         vol_shape = tuple(A.domain_shape)[1:]
@@ -192,9 +194,10 @@ class DDSAlgorithm(TSDAlgorithm):
     def prior_map(self, t, state=None, requires_grad=False):
         del requires_grad
         state = state if state is not None else self.current_state()
-        if self.current_sampling_idx >= self.num_sampling_steps:
+        k = int(self.frame_clock[t])
+        if k >= self.num_sampling_steps:
             return state.h[t].to(self.device, non_blocking=True), None
-        i, _ = self.time_pairs[self.current_sampling_idx]
+        i, _ = self.time_pairs[k]
         x0, eps = self._denoise(state.h[t].to(self.device, non_blocking=True), i)
         state.phi[t][0].copy_(x0.detach())   # φ_t ← x̂_t; CG refines it in place
         return x0, {"eps": eps}
@@ -208,32 +211,36 @@ class DDSAlgorithm(TSDAlgorithm):
         return result
 
     def hidden_step(self, state, frame_results):
-        """DDIM/DDPM: advance h_t = x_t^(τ_k) → x_t^(τ_{k+1}) for all T frames."""
-        _, j = self.time_pairs[self.current_sampling_idx]
-        if j >= 0:
-            alpha = self.alphas_cumprod[j].to(self.device)
-            a, b  = alpha.sqrt(), (1.0 - alpha).sqrt()
-            noise_shared = (self._ddim_noise(state.h[0].shape, state.h.dtype)
-                            if self.shared_noise and self.eta > 0.0 else None)
+        """DDIM/DDPM: advance h_t = x_t^(τ_k) → x_t^(τ_{k+1}) for every active frame."""
+        noise_shared = {}   # one shared draw per step, reused by every frame at that step
         for t, result in frame_results.items():
+            k = int(self.frame_clock[t])
+            if k >= self.num_sampling_steps:
+                continue
+            _, j = self.time_pairs[k]
             x_tilde = state.phi[t][0].to(self.device, non_blocking=True)
             if j >= 0:
+                alpha = self.alphas_cumprod[j].to(self.device)
+                a, b  = alpha.sqrt(), (1.0 - alpha).sqrt()
                 if self.eta > 0.0:
-                    noise = (noise_shared if noise_shared is not None
-                             else self._ddim_noise(state.h[t].shape, state.h.dtype, t))
+                    if self.shared_noise:
+                        if k not in noise_shared:
+                            noise_shared[k] = self._ddim_noise(state.h[0].shape, state.h.dtype, k)
+                        noise = noise_shared[k]
+                    else:
+                        noise = self._ddim_noise(state.h[t].shape, state.h.dtype, k, t)
                     noise = noise.to(self.device, non_blocking=True)
                     x_tilde = a * (x_tilde * 2.0 - 1.0) + b * (self.eta * noise + (1.0 - self.eta**2)**0.5 * result["eps"])
                 else:
                     x_tilde = a * (x_tilde * 2.0 - 1.0) + b * result["eps"]
             state.h[t].copy_(x_tilde.detach().cpu())
-        self.current_sampling_idx += 1
+            self.frame_clock[t] += 1
         return self.current_state()
 
-    def _ddim_noise(self, shape, dtype, t=None):
+    def _ddim_noise(self, shape, dtype, k, t=None):
         # Deterministic CPU noise from (seed, step[, frame]) so main and every
-        # worker generate identical realizations for synchronized hidden states.
-        offset = (self.current_sampling_idx if t is None
-                  else self.current_sampling_idx * self.T + t)
+        # worker generate identical realizations for the same frame and step.
+        offset = k if t is None else k * self.T + t
         g = torch.Generator().manual_seed(self._noise_seed + offset)
         return torch.randn(shape, dtype=dtype, generator=g)
 
@@ -241,17 +248,19 @@ class DDSAlgorithm(TSDAlgorithm):
         # Each chunk replays the full reverse trajectory.  The deterministic
         # noise (seed, step[, frame]) gives every chunk identical realizations
         # — that shared stochasticity is what couples the chunks temporally.
-        del frames
-        self.current_sampling_idx = 0
+        self.frame_clock[np.asarray(frames, dtype=np.int64)] = 0
 
     def step(self, step_num=None):
-        if self.current_sampling_idx >= self.num_sampling_steps:
+        if self._trajectory_done():
             return 0.0, self._select_indices()
-        return super().step(step_num if step_num is not None else self.current_sampling_idx)
+        return super().step(step_num if step_num is not None else int(self.frame_clock.min()))
+
+    def _trajectory_done(self):
+        return int(self.frame_clock[np.asarray(self._active_frames, dtype=np.int64)].min()) >= self.num_sampling_steps
 
     def set_eval_mode(self):
         self.model.eval()
 
     def log_status(self, step, loss):
         if step % getattr(self._config, "save_period", 20) == 0:
-            print(f"[DDS] Step {step}, diffusion {self.current_sampling_idx}/{self.num_sampling_steps}, loss={loss:.6f}")
+            print(f"[DDS] Step {step}, diffusion {int(self.frame_clock.min())}/{self.num_sampling_steps}, loss={loss:.6f}")

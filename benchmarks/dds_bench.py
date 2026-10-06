@@ -94,7 +94,8 @@ def dds_bench(A, y, config_path=None, config=None, x_gt=None, solver=None):
     if not getattr(config, "istest", False):
         num_steps = getattr(config, "n_iter", None)
         if num_steps is None:
-            num_steps = solver.num_sampling_steps - solver.current_sampling_idx
+            num_steps = ((solver.num_sampling_steps - int(solver.frame_clock.min()))
+                         * -(-solver.T // solver.B))
         recon, _ = solver.run(num_steps)
         return (recon, solver) if new_solver else recon
 

@@ -23,12 +23,15 @@ TEMPORAL_SCOPE = {'frame-wise': 0, 'windowed': 1, 'global': 2}
 
 class TSDAlgorithm(MultiGPUEngine):
 
-    # Which frames does each map need? (its temporal scope)
-    #   'frame-wise' — only frame t          → any subset of frames, fully parallel
-    #   'windowed'   — frame t and t±1       → contiguous chunks, runs on main GPU
-    #                  (e.g. temporal TV)      for now (TODO: neighbor exchange)
-    #   'global'     — the full sequence     → collected on one GPU, batch variants
-    #                  (e.g. video prior)
+    # Which frames does each map need? (its temporal scope, the map's reach)
+    #   'frame-wise'  only frame t. Any active set, frames dealt round robin.
+    #   'windowed'    a bounded window. The active set is evaluated in blocks of
+    #                 temporal_chunk_size frames plus temporal_radius neighbors
+    #                 on either side, and each device gets one contiguous run.
+    #                 Covers a stencil (temporal TV, radius 1, free block size)
+    #                 and a clip prior (block size = clip length, radius 0).
+    #   'global'      the whole sequence. Every frame in every iteration, all
+    #                 collected on one device.
     # Subclasses override these, a temporal regularizer raises the Γ scope at init.
     prior_map_temporal_scope            = 'frame-wise'
     data_consistency_map_temporal_scope = 'frame-wise'
@@ -77,12 +80,6 @@ class TSDAlgorithm(MultiGPUEngine):
     # it happens to allocate a buffer.
     frame_state_residency = 'device'
 
-    # Note: Diffusion methods need the full active subsequence every iteration
-    # so that all hidden states share the same τ_k (when run() partitions the
-    # sequence into chunks, "full" means the current chunk).  This is a
-    # synchronization constraint, not frame coupling.
-    requires_full_batch = False
-
     # Scalar solver state outside the optimizer and the hidden state that a
     # checkpoint must carry (e.g. a diffusion method's position in its reverse
     # trajectory).  Saved and restored by name in save_state / load_state.
@@ -110,7 +107,12 @@ class TSDAlgorithm(MultiGPUEngine):
                 self._config, "device",
                 torch.device("cuda" if torch.cuda.is_available() else "cpu"),
             )
-            self.B = getattr(self._config, "batch_size", A.num_bins)
+            # Active set size B: which frames contribute this iteration.  This
+            # is the mathematical quantity of Eq. active-set, it changes what is
+            # computed.  The old name is still honoured so existing configs
+            # keep working.
+            self.B = getattr(self._config, "active_set_size",
+                             getattr(self._config, "batch_size", A.num_bins))
 
             if is_dynamic_data(self._y):
                 # Streaming y: frames are pulled on demand via self._y[t], so
@@ -231,6 +233,7 @@ class TSDAlgorithm(MultiGPUEngine):
                                      self.hidden_step_temporal_scope)
                 and self.hidden_step_temporal_scope == 'frame-wise')
 
+            self._install_frame_assignment()
             self._place_frame_state()
 
             # Scheduling state: the active subsequence the solver currently
@@ -386,6 +389,24 @@ class TSDAlgorithm(MultiGPUEngine):
             self._x_cache[t] = x_t.detach() if isinstance(x_t, torch.Tensor) else x_t
         return frame_result
 
+    def _install_frame_assignment(self):
+        """Deal frames to devices once and record the result on the operator.
+
+        The operator is the single store of which device owns which frame, and
+        the multi-GPU engine reads it from there.  The dealing itself is decided
+        here because it depends on the temporal scopes, which the operator
+        cannot know: round robin for framewise maps, whole contiguous chunks
+        for coupled ones (_assign_frames).  When the step is not dispatched,
+        every frame belongs to the first device, since scattering them would
+        only add a host round trip per frame to a device visited in turn.
+        """
+        n = len(self._A.devices)
+        if self._dispatches_frames:
+            frame_lists = self._assign_frames(self.T, n)
+        else:
+            frame_lists = [list(range(self.T))] + [[] for _ in range(n - 1)]
+        self._A.assign_frames(frame_lists)
+
     def _place_frame_state(self):
         """Move each frame's time-variant parameters onto its own device.
 
@@ -396,10 +417,16 @@ class TSDAlgorithm(MultiGPUEngine):
         """
         if not self.is_torch or self.frame_state_residency != 'device':
             return
+        # A process computes on one device, so whatever state it holds lives
+        # there.  Its own frames because it computes them, and when dispatching,
+        # the main process's copies of the other ranks' frames too: it only
+        # mirrors those and folds results back with .to(), so placing them on
+        # the owner's GPU just allocated main's memory on devices it never uses.
+        home = self._A.frame_lists()[0][0] if self._dispatches_frames else None
         for t, p_list in enumerate(self._optimizer.time_variant_params):
             if t >= self.T:
                 break
-            target = self.device_for(t)
+            target = self.device_for(t if home is None else home)
             for i, p in enumerate(p_list):
                 if not isinstance(p, torch.Tensor) or str(p.device) == target:
                     continue
@@ -428,18 +455,14 @@ class TSDAlgorithm(MultiGPUEngine):
                               self.data_consistency_map_temporal_scope)
 
     def device_for(self, t):
-        """Device that frame t's work runs on.
+        """Device that frame t's work runs on, read from the operator.
 
-        Follows the operator's round-robin assignment while the step is really
-        dispatched across the devices.  When it is not, scattering the frames
-        buys nothing and costs a host-device round trip per frame to a device
-        the single process only ever visits in turn, so the work stays on the
-        main device instead.  Callers inside the algorithm use this rather than
-        the operator's own assignment for that reason.
+        There is one map and it lives on the operator, dealt once by
+        _install_frame_assignment.  Inside a dispatched step the main process
+        holds rank 0's single-device operator (_as_rank0), so this resolves to
+        its own device there, the same way it does in every worker.
         """
-        if self._dispatches_frames:
-            return self._A.device_for(t)
-        return self._A.device_for(0)   # devices[0], the main device
+        return self._A.device_for(t)
 
     def step_context(self):
         """What the optimizer is lent for one step(), see optim.StepContext.
@@ -448,6 +471,15 @@ class TSDAlgorithm(MultiGPUEngine):
         (rebin) is picked up without the optimizer holding a stale reference.
         """
         return StepContext(operator=self._A, device_for=self.device_for)
+
+    def _step_optimizer(self):
+        """Apply the optimizer's update, Γ's second half.
+
+        A seam rather than a bare call, so an instrumented subclass can time
+        the update in one place instead of shadowing every path that reaches
+        it. Both batch paths and both worker paths go through here.
+        """
+        return self._optimizer.step(self.step_context())
 
     def _move_to_frame_device(self, value, target):
         if isinstance(value, torch.Tensor):
@@ -543,7 +575,7 @@ class TSDAlgorithm(MultiGPUEngine):
 
         self._last_frame_results = frame_results
         self._apply_invariant_regularizer()
-        self._opt_vars = self._optimizer.step(self.step_context())
+        self._opt_vars = self._step_optimizer()
 
         losses = [self._frame_result_loss(r) for r in frame_results.values()]
         return sum(losses) / max(1, len(losses))
@@ -710,9 +742,11 @@ class TSDAlgorithm(MultiGPUEngine):
         the model (or VRAM) can take jointly.  Only legal without a trainable
         shared θ, since independent chunks would each pull it their own way,
         a method with no time-invariant parameter at all (e.g. DDS) is always
-        safe to chunk this way.  Temporal coupling across chunks comes from
-        shared stochasticity (deterministic per-step noise seeds), not from
-        communication, a windowed Γ term does not couple across boundaries.
+        safe to chunk this way.  Nothing is communicated between partitions,
+        and a windowed Γ term does not reach across their boundaries.  They
+        only share what a method draws from common noise seeds, as frame-wise
+        DDS does with shared_noise, while dds_video keys noise per frame and
+        leaves its partitions uncoupled.
         """
         n = getattr(self._config, 'max_active_frames', None)
         if n is None or int(n) >= self.T:
@@ -884,6 +918,7 @@ class TSDAlgorithm(MultiGPUEngine):
         self._active_frames = list(range(new_T))
         self._sweep_queue = []
 
+        self._install_frame_assignment()
         self._place_frame_state()
         self._teardown_workers()
 
@@ -900,13 +935,13 @@ class TSDAlgorithm(MultiGPUEngine):
         #   'shuffled' — per-sweep permutation drained in chunks of B
         #                (SGD without replacement)
         #   'ordered'  — sequential contiguous chunks of B per sweep
-        # 'global' anywhere (or diffusion's τ_k sync) forces the full ordered
-        # subsequence, 'windowed' forces 'ordered' (fresh neighbor cache).
+        # 'global' anywhere forces the full ordered subsequence, 'windowed'
+        # forces 'ordered' (fresh neighbor cache).
         frames = self._active_frames
         scopes = (self.prior_map_temporal_scope,
                   self.data_consistency_map_temporal_scope,
                   self.hidden_step_temporal_scope)
-        if 'global' in scopes or self.requires_full_batch:
+        if 'global' in scopes:
             return self._as_index_array(frames)
 
         mode = ('ordered' if 'windowed' in scopes
