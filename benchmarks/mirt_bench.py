@@ -48,14 +48,15 @@ class BenchMIRTAlgorithm(BenchTSDAlgorithm, MIRTAlgorithm):
         if self.variant_regularizer is None:
             return 0.0
         return sum(
-            float(self.variant_regularizer.loss_phi_t(self.params[t], t, self))
+            float(self.variant_regularizer.loss_phi_t(self._optimizer.time_variant_params[t][0], t, self))
             for t in range(self.T)
         )
 
     def _motion_temporal_rmse(self):
         if self.T <= 1:
             return 0.0
-        diff = self.params[1:] - self.params[:-1]
+        params = self.get_opt_vars()[1]
+        diff = params[1:] - params[:-1]
         return float(torch.sqrt(torch.mean(diff * diff)).detach().cpu())
 
     # ---------- backbone overrides ----------
@@ -64,12 +65,13 @@ class BenchMIRTAlgorithm(BenchTSDAlgorithm, MIRTAlgorithm):
         # Mirrors MIRTAlgorithm.downstream_grads, splitting the motion gradient
         # into its data and R_Phi (variant regularizer) contributions for the stats.
         dev = grad_x_t.device
-        motion_t = self.params[t].to(dev)
+        p_t = self._optimizer.time_variant_params[t][0]
+        motion_t = p_t.to(dev)
         with torch.no_grad():
             grad_x0   = self._motion_op.adjoint(grad_x_t, motion_t)
-            data_grad = self._motion_op.param_grad(grad_x_t, x_t).to(self.device)
+            data_grad = self._motion_op.param_grad(grad_x_t, x_t).to(p_t.device)
             if self.variant_regularizer is not None:
-                reg_grad = self.variant_regularizer.grad_phi_t(self.params[t], t, self)
+                reg_grad = self.variant_regularizer.grad_phi_t(p_t, t, self)
                 reg_grad = torch.as_tensor(reg_grad, dtype=data_grad.dtype,
                                              device=data_grad.device).expand_as(data_grad)
             else:

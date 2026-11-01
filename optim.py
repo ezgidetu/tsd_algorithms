@@ -1,3 +1,4 @@
+import copy
 from abc import ABC, abstractmethod
 from typing import Callable, NamedTuple
 
@@ -240,7 +241,10 @@ class AdamOptimizer(TSDOptimizer):
         return sd
 
     def load_state_dict(self, state):
-        self._adam.load_state_dict(state)
+        # A state sent to a spawned worker arrives in shared memory, and Adam
+        # keeps the step counters it is given and increments them in place, so
+        # without a copy every rank would advance the same counters.
+        self._adam.load_state_dict(copy.deepcopy(state))
 
     def step(self, ctx=None):
         del ctx   # the wrapped torch optimizer needs nothing from the algorithm

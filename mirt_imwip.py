@@ -92,18 +92,15 @@ class MIRTImWIPAlgorithm(TSDAlgorithm):
             device = getattr(config, "device",
                              torch.device("cuda" if torch.cuda.is_available() else "cpu"))
             self.x = torch.zeros(self.N, dtype=torch.float32, device=device)
-            self.motion_params = torch.zeros(
-                (A.num_bins, n_motion_params), dtype=torch.float32, device=device
-            )
+            new_p = lambda: torch.zeros(n_motion_params, dtype=torch.float32, device=device)
         else:
             self.x = np.zeros(self.N, dtype=np.float32)
-            self.motion_params = np.zeros(
-                (A.num_bins, n_motion_params), dtype=np.float32
-            )
+            new_p = lambda: np.zeros(n_motion_params, dtype=np.float32)
 
+        # p_t lives only in the optimizer's per-frame slot, phi_t of the backbone.
         optimizer = GDOptimizer(
             time_invariant_params=[self.x],
-            time_variant_params=[[self.motion_params[t]] for t in range(A.num_bins)],
+            time_variant_params=[[new_p()] for _ in range(A.num_bins)],
             learning_rate_inv=getattr(config, "lr_inv", 1e-2),
             learning_rate_var=getattr(config, "lr_var", 1e-5),
         )
@@ -116,15 +113,17 @@ class MIRTImWIPAlgorithm(TSDAlgorithm):
             return t.detach().cpu().numpy()
         return np.asarray(t)
 
+    def _motion_params(self):
+        """The per-frame slots stacked into one (T, n) array."""
+        return np.stack([self._to_numpy(p[0]) for p in self._optimizer.time_variant_params])
+
     def _get_M(self):
         """M_fn(motion_params), rebuilt only when motion_params has actually
         changed since the last call (i.e. once per optimizer step, not once
-        per frame per call).  The cached key is always a copy: _to_numpy can
-        alias self.motion_params' own memory (np.asarray is a no-op on an
-        already-numpy array), so comparing against a live view would never
-        detect an in-place update from optimizer.step().
+        per frame per call).  The cached key is always a copy, so an in-place
+        update from optimizer.step() is detected.
         """
-        mp_np = self._to_numpy(self.motion_params)
+        mp_np = self._motion_params()
         if self._M_cache is None or not np.array_equal(mp_np, self._M_cache_key):
             self._M_cache = self.M_fn(mp_np)
             self._M_cache_key = mp_np.copy()
@@ -176,7 +175,7 @@ class MIRTImWIPAlgorithm(TSDAlgorithm):
         self._optimizer.accumulate_grad(t, [grad_x0], [grad_param])
     
     def get_opt_vars(self):
-        return self.x, self.motion_params
+        return self.x, self._motion_params()
 
     def evaluate(self, x_gt=None, metric_fn=None):
         _, metrics = super().evaluate(x_gt=x_gt, metric_fn=metric_fn)

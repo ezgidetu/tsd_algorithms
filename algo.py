@@ -21,6 +21,16 @@ from tsd_algorithms.optim import TSDOptimizer, AdamOptimizer, StepContext
 # than a 'windowed' one, which is more coupled than 'frame-wise'.
 TEMPORAL_SCOPE = {'frame-wise': 0, 'windowed': 1, 'global': 2}
 
+
+def interp_frames(values, old_c, new_c):
+    """Per-frame values given at frame center times old_c, linearly
+    interpolated at new_c and extrapolated linearly beyond the two end frames."""
+    if len(values) == 1:
+        return [values[0] * 1 for _ in new_c]
+    j = np.clip(np.searchsorted(old_c, new_c), 1, len(old_c) - 1)
+    w = (new_c - old_c[j - 1]) / (old_c[j] - old_c[j - 1])
+    return [values[a - 1] + float(wa) * (values[a] - values[a - 1]) for a, wa in zip(j, w)]
+
 class TSDAlgorithm(MultiGPUEngine):
 
     # Which frames does each map need? (its temporal scope, the map's reach)
@@ -248,6 +258,9 @@ class TSDAlgorithm(MultiGPUEngine):
             # its steps are done.  Lets run() continue after load_state.
             self._chunk_idx = 0
             self._chunk_step = 0
+            # Calls of rebin on this solver, replayed by load_state so a resumed
+            # run has the same frames.
+            self._rebins = []
 
     # ---------- subclass interface ----------
 
@@ -431,8 +444,8 @@ class TSDAlgorithm(MultiGPUEngine):
                 if not isinstance(p, torch.Tensor) or str(p.device) == target:
                     continue
                 if p._base is not None:
-                    # A view into a tensor the method still holds (SAMCIRT keeps
-                    # self.params and hands out self.params[t]).  Replacing it
+                    # A view into a tensor the method still holds (a method that
+                    # keeps one stacked tensor and hands out its rows).  Replacing it
                     # here would leave the method reading the original while the
                     # optimizer updated a copy, so leave placement to whoever
                     # owns the storage.
@@ -808,8 +821,9 @@ class TSDAlgorithm(MultiGPUEngine):
     def save_state(self, path):
         """Write everything a resumed run needs into one file at path.
 
-        Parameters, optimizer state, hidden state, the frame schedule and the
-        RNG states, so that on one device a resumed run continues bit for bit.
+        Parameters, optimizer state, hidden state, the frame schedule, the
+        rebin calls made on this solver and the RNG states, so that on one
+        device a resumed run continues bit for bit.
         The file is written under a temporary name and then renamed over path,
         so a run killed while writing still leaves the previous checkpoint.
         """
@@ -825,6 +839,7 @@ class TSDAlgorithm(MultiGPUEngine):
             'loss_history': list(self.loss_history),
             'chunk_idx':    self._chunk_idx,
             'chunk_step':   self._chunk_step,
+            'rebins':       list(self._rebins),
             'rng_torch':    torch.get_rng_state(),
             'rng_cuda':     (torch.cuda.get_rng_state(self.device)
                              if torch.device(self.device).type == 'cuda' else None),
@@ -849,6 +864,10 @@ class TSDAlgorithm(MultiGPUEngine):
                 "the workers already hold their own copy of the state."
             )
         state = torch.load(path, map_location='cpu', weights_only=False)
+        # Same frames as the saved run first, so phi and h fit them.  Older
+        # checkpoints carry no record and were never rebinned.
+        for args, kwargs in state.get('rebins', []):
+            self.rebin(*args, **kwargs)
         self.set_time_invariant_params_flat(state['theta'])
         if state['phi'] is not None:
             self.set_time_variant_params_flat(state['phi'])
@@ -869,32 +888,24 @@ class TSDAlgorithm(MultiGPUEngine):
         np.random.set_state(state['rng_numpy'])
 
     def rebin(self, *args, **kwargs):
-        """Change the operator's temporal binning on a live solver.
+        """Change the temporal binning of a live solver, with the arguments of
+        ScanGeometry.rebin.
 
-        A subclass that can survive an operator rebin overrides this: it rebins
-        the operator (``self._A.rebin(*args, **kwargs)``), resamples whatever
-        holds its per-frame state onto the new frame count, then calls
-        ``self._apply_rebin(new_time_variant_params, y=regrouped_y)``.  There is
-        no single resampling rule that fits every method (motion parameters
-        interpolate, a latent trajectory re-interpolates between fixed
-        endpoints), so the base refuses rather than guess.
+        The measurements follow on their own, for contiguous and interleaved
+        bins alike, since y is the scan's raw view stream.  Every per-frame
+        parameter in the optimizer's slots is interpolated linearly at the new
+        frame center times and extrapolated linearly beyond the two end frames,
+        so this applies to methods that keep all their per-frame state there.
+        The frame schedule and device assignment are rebuilt, and multi-GPU
+        workers are dropped so the next step re-spawns them at the new count.
         """
-        raise NotImplementedError(
-            f"{type(self).__name__} does not support mid-run rebin. Override "
-            "rebin: call self._A.rebin(...), resample the per-frame state, then "
-            "call self._apply_rebin(new_time_variant_params, y=regrouped_y)."
-        )
-
-    def _apply_rebin(self, time_variant_params, y=None):
-        """Rebuild every frame-indexed structure after the binning changed.
-
-        Called from a rebin override once the new per-frame parameters (and the
-        regrouped measurements) are ready.  Resizes the optimizer's per-frame
-        parameter and gradient buffers, resets the frame schedule, re-places the
-        per-frame state on its devices, and drops the multi-GPU workers so the
-        next step re-spawns them at the new frame count through the existing
-        lazy _setup_workers path.
-        """
+        sg = self._A.scan_geometry
+        if not (is_dynamic_data(self._y) and self._y.follows_binning
+                and self._y.geometry is sg):
+            raise ValueError(
+                "rebin needs y as the raw view stream over the operator's own scan "
+                "geometry, dynamic_data(A.scan_geometry, views) with views of shape "
+                "(rows, projections, cols), so the measurements follow the new bins.")
         scopes = (self.prior_map_temporal_scope,
                   self.data_consistency_map_temporal_scope,
                   self.hidden_step_temporal_scope)
@@ -903,16 +914,29 @@ class TSDAlgorithm(MultiGPUEngine):
                 "mid-run rebin is implemented for frame-wise scopes only; a "
                 "windowed or global map reshuffles frame ownership when T changes."
             )
+        if type(self).hidden_step is not TSDAlgorithm.hidden_step:
+            raise NotImplementedError("a hidden state cannot be resampled in time")
+        tvp = self._optimizer.time_variant_params
+        if len(tvp) != self.T or not all(tvp):
+            raise NotImplementedError(
+                "rebin resamples the optimizer's per-frame slots, and this method "
+                "keeps its per-frame state elsewhere")
+        if self._optimizer.state_dict() is not None:
+            raise NotImplementedError(
+                "the optimizer keeps per-frame state, which cannot be resampled in time")
 
-        new_T = self._A.num_bins
-        self._optimizer.time_variant_params = [list(p_list) for p_list in time_variant_params]
+        old_T, old_c = self.T, sg.frame_centers
+        self._A.rebin(*args, **kwargs)
+        new_T, new_c = self._A.num_bins, sg.frame_centers
+        slots = [[p[k].detach().to(self.device) if isinstance(p[k], torch.Tensor)
+                  else np.asarray(p[k]) for p in tvp] for k in range(len(tvp[0]))]
+        slots = [interp_frames(s, old_c, new_c) for s in slots]
+        self._optimizer.time_variant_params = [[s[t] for s in slots] for t in range(new_T)]
         self._optimizer.time_variant_grads  = [None] * new_T
         self._optimizer.T = new_T
 
         self.T = new_T
-        self.B = min(self.B, new_T)
-        if y is not None:
-            self._y = y
+        self.B = new_T if self.B == old_T else min(self.B, new_T)
 
         self._x_cache = {}
         self._active_frames = list(range(new_T))
@@ -921,6 +945,7 @@ class TSDAlgorithm(MultiGPUEngine):
         self._install_frame_assignment()
         self._place_frame_state()
         self._teardown_workers()
+        self._rebins.append((args, kwargs))
 
     def _as_index_array(self, frames):
         return (torch.tensor(frames, dtype=torch.long, device=self.device)

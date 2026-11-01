@@ -4,6 +4,7 @@ import torch
 import torch.nn.functional as F
 import yaml
 
+from tomosipo_dynamic.DynamicData import is_dynamic_data
 from tsd_algorithms.algo import TSDAlgorithm
 from tsd_algorithms.optim import GDOptimizer
 
@@ -129,22 +130,21 @@ class TranslationMotionOperator:
 
 class MIRTAlgorithm(TSDAlgorithm):
     def __init__(self, A, y, config):
-        if not isinstance(y, torch.Tensor):
-            raise TypeError("MIRTAlgorithm requires y as a torch.Tensor")
+        if not isinstance(y[0] if is_dynamic_data(y) else y, torch.Tensor):
+            raise TypeError("MIRTAlgorithm requires y as torch tensors")
 
         self.config = config
         self.device = torch.device(config.device)
         self.vol_shape = tuple(A.domain_shape[1:])
 
         self.x = torch.zeros(self.vol_shape, dtype=torch.float32, device=self.device)
-        self.params = torch.zeros(
-            A.num_bins, len(self.vol_shape), dtype=torch.float32, device=self.device,
-        )
         self._motion_op = TranslationMotionOperator(self.vol_shape)
 
+        # p_t lives only in the optimizer's per-frame slot, phi_t of the backbone.
         optimizer = GDOptimizer(
             time_invariant_params=[self.x],
-            time_variant_params=[[self.params[t]] for t in range(A.num_bins)],
+            time_variant_params=[[torch.zeros(len(self.vol_shape), dtype=torch.float32,
+                                              device=self.device)] for _ in range(A.num_bins)],
             learning_rate_inv=getattr(config, "lr_inv", 1e-5),
             learning_rate_var=getattr(config, "lr_var", 5e-5),
         )
@@ -164,22 +164,23 @@ class MIRTAlgorithm(TSDAlgorithm):
         del state, requires_grad
         dev = self._A.device_for(t)
         x = self._optimizer.time_invariant_params[0].to(dev)
-        motion_t = self.params[t].to(dev)
+        motion_t = self._optimizer.time_variant_params[t][0].to(dev)
         with torch.no_grad():
             return self._motion_op.forward(x, motion_t), None
 
     def downstream_grads(self, x_t, grad_x_t, t):
         dev = grad_x_t.device
-        motion_t = self.params[t].to(dev)
+        p_t = self._optimizer.time_variant_params[t][0]
+        motion_t = p_t.to(dev)
         with torch.no_grad():
             grad_x0 = self._motion_op.adjoint(grad_x_t, motion_t)
-            grad_p  = self._motion_op.param_grad(grad_x_t, x_t).to(self.device)
+            grad_p  = self._motion_op.param_grad(grad_x_t, x_t).to(p_t.device)
             if self.variant_regularizer is not None:
-                grad_p = grad_p + self.variant_regularizer.grad_phi_t(self.params[t], t, self)
+                grad_p = grad_p + self.variant_regularizer.grad_phi_t(p_t, t, self)
         self._optimizer.accumulate_grad(t, grads_invariant=[grad_x0], grads_variant=[grad_p])
 
     def get_opt_vars(self):
-        return self.x, self.params
+        return self.x, torch.stack([p[0].to(self.device) for p in self._optimizer.time_variant_params])
 
     def evaluate(self, x_gt=None, metric_fn=None):
         _, metrics = super().evaluate(x_gt=x_gt, metric_fn=metric_fn)
