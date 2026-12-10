@@ -151,7 +151,7 @@ def _worker_boot(init_dict):
     config_worker.device      = dev
     config_worker.gpu_num     = device_id   # needed by TSDAlgorithm.__init__
     config_worker.istest      = False
-    config_worker.batch_size  = init_dict['batch_size']   # global B, not local slice
+    config_worker.active_set_size = init_dict['active_set_size']   # global B, not local slice
     config_worker.save_period = 10_000_000
 
     algo_cls = getattr(importlib.import_module(init_dict['algo_cls_module']),
@@ -276,7 +276,7 @@ def _worker_loop(init_dict, task_q, result_q):
         halo, batch_frames = task[1], task[2]
         algo._optimizer.zero_grad()
 
-        if algo.uses_windowed_batch:
+        if algo.is_windowed_batch:
             # Inject the boundary neighbor params main sent, then run the
             # chunked windowed batch over this rank's share — its halo
             # regenerates x_{t±1} locally from the injected (replicated θ).
@@ -325,7 +325,7 @@ def _worker_loop(init_dict, task_q, result_q):
 class MultiGPUEngine:
     """Frame-parallel execution over GPUs for TSDAlgorithm.
 
-    Used when every map is 'frame-wise' or 'windowed' (never 'global'); the
+    Used when every map is 'framewise' or 'windowed' (never 'global'); the
     dispatch decision itself lives in TSDAlgorithm.update_batch.  Workers
     spawn lazily on the first multi-GPU batch.
     """
@@ -338,18 +338,18 @@ class MultiGPUEngine:
 
     # ---------- setup / teardown ----------
 
-    def _assign_frames(self, T, n_gpus):
+    def _split_frames(self, T, n_gpus):
         """Frame → GPU assignment: contiguous blocks when any map couples
         neighbouring frames (edges handled by _halo_for_worker), else
         round-robin."""
-        coupled = any(scope != 'frame-wise' for scope in
+        coupled = any(scope != 'framewise' for scope in
                       (self.prior_map_temporal_scope,
                        self.data_consistency_map_temporal_scope,
                        self.hidden_step_temporal_scope))
         if not coupled:
             return [list(range(w, T, n_gpus)) for w in range(n_gpus)]
 
-        if self.prior_map_temporal_scope != 'frame-wise':
+        if self.prior_map_temporal_scope != 'framewise':
             # A coupled Ψ is only defined on a whole chunk (for a pretrained
             # clip model, exactly its clip length), so the split has to be in
             # whole chunks or a rank would be handed a partial clip the model
@@ -454,7 +454,7 @@ class MultiGPUEngine:
             init_dict = {
                 'project_root':    proj_root,
                 'device_id':       devices[w],
-                'batch_size':      self.B,          # global B for grad normalization
+                'active_set_size': self.B,          # global B for grad normalization
                 'A_init_args':     A_kwargs,
                 'A_cls_module':    type(self._A).__module__,
                 'A_cls_name':      type(self._A).__name__,
@@ -580,7 +580,7 @@ class MultiGPUEngine:
         """Boundary-neighbor variant params for a contiguous block, read from
         main's current (post-last-step) state — the Jacobi neighbors at step
         start.  Workers regenerate x_{t±R} from these + replicated θ, where R
-        is self.temporal_radius (widened at init to the widest required_radius
+        is self.temporal_radius (widened at init to the widest required_temporal_radius
         among attached coupling regularizers, e.g. 2 for a curvature R_Phi term).
         """
         # No per-frame variant params (e.g. TDDIP: neighbours are regenerable
@@ -743,7 +743,7 @@ class MultiGPUEngine:
         """
         frame_lists   = self._worker_meta['frame_lists']
         worker_frames = self._worker_meta['worker_frames']
-        windowed      = self.uses_windowed_batch
+        windowed      = self.is_windowed_batch
 
         # Every rank must join the same all_reduce collective each step, so all
         # workers get a task; each computes only its share of the sampled batch

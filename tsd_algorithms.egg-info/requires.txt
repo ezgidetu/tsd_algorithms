@@ -1,0 +1,15 @@
+tomosipo_dynamic
+tomosipo>=0.7.0
+torch>=2.0
+numpy<2
+PyYAML
+scikit-image
+
+[imwip]
+imwip
+
+[viz]
+matplotlib
+zarr<3
+dask
+napari

@@ -17,7 +17,7 @@ point. Timings land in solver._bench_timings as lists of seconds.
 
 The windowed path is the one that runs: the prior is a clip model, so
 prior_map_temporal_scope is 'windowed' and the sweep goes through
-_windowed_batch rather than the frame-wise loop.
+_windowed_batch rather than the framewise loop.
 """
 
 import torch

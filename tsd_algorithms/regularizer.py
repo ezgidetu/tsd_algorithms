@@ -115,7 +115,7 @@ class ImageSpaceRegularizer(TSDRegularizer):
     # Temporal scope of grad_x_t.  The algorithm widens Γ's scope to this at
     # init, so e.g. a temporal TV term automatically makes the
     # data-consistency map 'windowed'.
-    temporal_scope = 'frame-wise'
+    temporal_scope = 'framewise'
 
     def grad_x_t(self, x_t, t, algo):
         del x_t, t, algo
@@ -138,7 +138,7 @@ class TemporalRegularizer(ImageSpaceRegularizer):
     # algorithm widens config.temporal_radius to the max declared by any
     # attached coupling term, so the halo (single- and multi-GPU) is always
     # at least this wide.
-    required_radius = 1
+    required_temporal_radius = 1
 
 
 class VariantParamRegularizer(TSDRegularizer):
@@ -151,8 +151,8 @@ class VariantParamRegularizer(TSDRegularizer):
     neighbors instead of assigning frames round-robin.
     """
 
-    temporal_scope = 'frame-wise'
-    required_radius = 0
+    temporal_scope = 'framewise'
+    required_temporal_radius = 0
 
     def grad_phi_t(self, phi_t, t, algo):
         del phi_t, t, algo
@@ -285,7 +285,7 @@ class VariantSmoothDiff(VariantParamRegularizer):
 
     This is a generic explicit temporal regularizer for any single
     tensor-valued phi_t stored in ``optimizer.time_variant_params[t][0]``.
-    required_radius equals order (grad_phi_t(t) reads phi_{t-order..t+order}),
+    required_temporal_radius equals order (grad_phi_t(t) reads phi_{t-order..t+order}),
     so the algorithm auto-widens config.temporal_radius to match under
     multi-GPU.
     """
@@ -298,7 +298,7 @@ class VariantSmoothDiff(VariantParamRegularizer):
         self.lam = float(lam)
         self.eps = float(eps)
         self.order = int(order)
-        self.required_radius = self.order
+        self.required_temporal_radius = self.order
 
     def grad_phi_t(self, phi_t, t, algo):
         if self.lam == 0.0:

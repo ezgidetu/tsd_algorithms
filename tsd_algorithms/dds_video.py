@@ -13,7 +13,7 @@ its (C, H, W) tensor. There is no shared/independent-noise distinction to
 configure.
 
 Only Psi (prior_map) is coupled. The data-consistency map Gamma and the
-hidden step H stay frame-wise: Gamma runs its M-step CG update independently
+hidden step H stay framewise: Gamma runs its M-step CG update independently
 per frame, and H advances each active x_t^(tau_k) -> x_t^(tau_{k+1}) by DDIM,
 reading tau_k from that frame's own clock (frame_clock), so frames left out of
 an iteration simply wait. This module implements exactly that split,
@@ -21,11 +21,11 @@ importing only the generic building blocks (TSDAlgorithm, CGOptimizer) that
 mirt.py/tddip.py also import — nothing from dds.py.
 
 When T exceeds the model's clip length (or VRAM), set
-``config.max_active_frames`` to the clip length: run() then solves the
-sequence in contiguous chunks, each replaying the full reverse trajectory.
-The noise is keyed by (seed, step, frame), so different chunks draw
-different noise and are not coupled to each other. Cross-chunk coupling is
-not implemented.
+``config.partition_size`` to the clip length: run() then solves the
+sequence in contiguous partitions, each replaying the full reverse trajectory.
+The noise is keyed by (seed, step, frame), so different partitions draw
+different noise and are not coupled to each other. Coupling across partitions
+is not implemented.
 
 Model contract (see DDSVideoAlgorithm._load_model / ._denoise_video):
     x_5d = x.unsqueeze(0).permute(0, 2, 1, 3, 4)   # (T,C,H,W) -> (1,C,T,H,W)
@@ -131,9 +131,9 @@ class DDSVideoAlgorithm(TSDAlgorithm):
     # Γ optimizes the clean per-frame parameter directly (Eq. dds), so nothing
     # backpropagates through Ψ and the coupling stays confined to the prior map.
     # Without this the conservative default would widen Γ to global as well and
-    # serialize a data-consistency step that is genuinely frame-wise.
+    # serialize a data-consistency step that is genuinely framewise.
     downstream_differentiates_prior_map = False
-    _checkpoint_attrs = ('frame_clock',)   # each frame's position in the reverse trajectory
+    checkpoint_attributes = ('frame_clock',)   # each frame's position in the reverse trajectory
 
     def __init__(self, A, y, config):
         self.config = config
@@ -306,10 +306,10 @@ class DDSVideoAlgorithm(TSDAlgorithm):
         g = torch.Generator().manual_seed(self._noise_seed + offset)
         return torch.randn(shape, dtype=dtype, generator=g)
 
-    def _begin_chunk(self, frames):
-        # Each chunk replays the full reverse trajectory, so its frames' clocks
-        # restart. Its frames still draw their own noise in _step_noise, so
-        # chunks stay uncoupled.
+    def _begin_partition(self, frames):
+        # Each partition replays the full reverse trajectory, so its frames'
+        # clocks restart. Its frames still draw their own noise in _step_noise,
+        # so partitions stay uncoupled.
         self.frame_clock[np.asarray(frames, dtype=np.int64)] = 0
 
     def step(self, step_num=None):
@@ -318,7 +318,7 @@ class DDSVideoAlgorithm(TSDAlgorithm):
         return super().step(step_num if step_num is not None else int(self.frame_clock.min()))
 
     def _trajectory_done(self):
-        return int(self.frame_clock[np.asarray(self._active_frames, dtype=np.int64)].min()) >= self.num_sampling_steps
+        return int(self.frame_clock[np.asarray(self._partition, dtype=np.int64)].min()) >= self.num_sampling_steps
 
     def set_eval_mode(self):
         if self.model is not None:

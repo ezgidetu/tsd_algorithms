@@ -26,5 +26,4 @@ except ImportError as error:
         ) from _imwip_error
 
 from .tddip import tddip
-from .tddip_naive import tddip_naive
-from .dds import dds
+from .dds_video import dds_video

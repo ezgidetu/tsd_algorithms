@@ -25,7 +25,7 @@ def mirt_imwip(A, y, M, config_path, x_gt=None, solver=None):
         Time series of projection data
     :param M: callable
         A function that takes a group of motion parameters and returns a
-        ``pylops.VStack`` of frame-wise warping operators
+        ``pylops.VStack`` of framewise warping operators
         (e.g., ``imwip.AffineWarpingOperator3D``).
     :param config_path: str
          Path to configuration YAML
@@ -131,7 +131,7 @@ class MIRTImWIPAlgorithm(TSDAlgorithm):
 
     def prior_map(self, t, state=None, requires_grad=False):
         """
-        Evaluate the frame-wise prior map from current x and motion_params.
+        Evaluate the framewise prior map from current x and motion_params.
 
         Returns:
             - torch.Tensor on self.device if backend is torch

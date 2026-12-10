@@ -1,0 +1,22 @@
+Metadata-Version: 2.4
+Name: tsd_algorithms
+Version: 0.1.0
+Summary: Dynamic tomography reconstruction algorithms for tomosipo_dynamic
+Requires-Python: >=3.9
+Requires-Dist: tomosipo_dynamic
+Requires-Dist: tomosipo>=0.7.0
+Requires-Dist: torch>=2.0
+Requires-Dist: numpy<2
+Requires-Dist: PyYAML
+Requires-Dist: scikit-image
+Provides-Extra: imwip
+Requires-Dist: imwip; extra == "imwip"
+Provides-Extra: viz
+Requires-Dist: matplotlib; extra == "viz"
+Requires-Dist: zarr<3; extra == "viz"
+Requires-Dist: dask; extra == "viz"
+Requires-Dist: napari; extra == "viz"
+Dynamic: provides-extra
+Dynamic: requires-dist
+Dynamic: requires-python
+Dynamic: summary

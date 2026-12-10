@@ -87,9 +87,9 @@ def _worker_loop_bench(init_dict, task_q, result_q):
             _ev = [] if bench else None
             frame_results_local = {}
             frame_losses = {}
-            if algo.uses_windowed_batch:
+            if algo.is_windowed_batch:
                 # Windowed runs untimed through the production chunked path; the
-                # per-frame CUDA-event timing below covers the frame-wise path.
+                # per-frame CUDA-event timing below covers the framewise path.
                 for t_nb, phi_nb in halo.items():
                     algo._optimizer.time_variant_params[t_nb][0].copy_(phi_nb.to(dev))
                 state = algo.current_state()
@@ -228,7 +228,7 @@ class BenchTSDAlgorithm(TSDAlgorithm):
                                   self.data_consistency_map_temporal_scope)):
             # Globally- or neighbor-coupled maps run untimed through the
             # production path (global gather / chunked windowed in TSDAlgorithm);
-            # the per-frame CUDA-event timing below covers the frame-wise path.
+            # the per-frame CUDA-event timing below covers the framewise path.
             return super()._single_gpu_batch(t_list)
 
         bench = getattr(self, '_bench_enabled', False)
@@ -286,7 +286,7 @@ class BenchTSDAlgorithm(TSDAlgorithm):
             lo, hi = chunk[0], chunk[-1]
             halo = [t for t in range(lo - R, hi + R + 1) if 0 <= t < self.T]
             proxies = {}
-            if self.prior_map_temporal_scope != 'frame-wise':
+            if self.prior_map_temporal_scope != 'framewise':
                 # Mirrors TSDAlgorithm._windowed_batch: a coupled Ψ scores the
                 # chunk in one call and cannot be asked for one frame at a
                 # time, so it is timed once per chunk rather than per frame.
@@ -296,8 +296,7 @@ class BenchTSDAlgorithm(TSDAlgorithm):
                 proxies = self.prior_map(halo, state=state, requires_grad=True)
                 e1.record()
                 psi_ev.append((e0, e1))
-                proxies = {t: (self._move_to_frame_device(x_t, self.device_for(t)), aux_t)
-                           for t, (x_t, aux_t) in proxies.items()}
+                proxies = self._on_frame_devices(proxies)
             else:
                 for t in halo:
                     e0 = torch.cuda.Event(enable_timing=True)
@@ -339,7 +338,7 @@ class BenchTSDAlgorithm(TSDAlgorithm):
         frame_lists   = meta['frame_lists']
         worker_frames = meta['worker_frames']
         bench         = getattr(self, '_bench_enabled', False)
-        windowed = self.uses_windowed_batch
+        windowed = self.is_windowed_batch
 
         # All ranks must join the same all_reduce each step; each computes only
         # its share of the sampled batch (empty share → zero θ-grad contribution).
