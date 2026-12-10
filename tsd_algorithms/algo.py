@@ -64,7 +64,9 @@ class TSDAlgorithm(MultiGPUEngine):
     # directly. It matters only when Ψ is coupled, and True is the safe default.
     downstream_differentiates_prior_map = True
 
-    # Halo width and block size of the windowed path, both overridable in config.
+    # The windowed path processes the active set in blocks of temporal_chunk_size
+    # frames, each with temporal_radius neighboring frames on either side. Both
+    # can be overridden in config.
     temporal_radius     = 1
     temporal_chunk_size = 2
 
@@ -160,14 +162,17 @@ class TSDAlgorithm(MultiGPUEngine):
 
         # The frames of the current partition (all of them unless run() splits
         # the sequence, see _partitions), the queue of a shuffled or ordered
-        # sweep, and the number of sweeps started.
+        # sweep, and the frames processed so far (see epoch).
         self._partition = list(range(self.T))
         self._sweep_queue = []
-        self.epoch = 0
-        # Progress of run(), so it can continue after load_state, and the rebin
-        # calls that load_state replays.
+        self._frames_processed = 0
+        # Where run() currently is determined by the index of current partition 
+        # and the number of steps done in it. A checkpoint stores both, so a resumed run()
+        # skips the partitions and steps that are already done.
         self._partition_idx = 0
         self._partition_step = 0
+        # The arguments of every rebin call on this solver.
+        # Used by load_state.
         self._rebins = []
 
     def current_state(self):
@@ -594,7 +599,7 @@ class TSDAlgorithm(MultiGPUEngine):
             'h':            self.get_hidden_state_flat(),
             'optimizer':    self._optimizer.state_dict(),
             'attrs':        {k: getattr(self, k) for k in self.checkpoint_attributes},
-            'epoch':        self.epoch,
+            'frames_processed': self._frames_processed,
             'sweep_queue':  list(self._sweep_queue),
             'loss_history': list(self.loss_history),
             'partition_idx':  self._partition_idx,
@@ -633,7 +638,7 @@ class TSDAlgorithm(MultiGPUEngine):
             self._optimizer.load_state_dict(state['optimizer'])
         for k, v in state['attrs'].items():
             setattr(self, k, v)
-        self.epoch         = state['epoch']
+        self._frames_processed = state['frames_processed']
         self._sweep_queue  = state['sweep_queue']
         self.loss_history  = state['loss_history']
         self._partition_idx  = state['partition_idx']
@@ -693,6 +698,7 @@ class TSDAlgorithm(MultiGPUEngine):
 
         self.T = new_T
         self.B = new_T if self.B == old_T else min(self.B, new_T)
+        self._frames_processed = round(self._frames_processed * new_T / old_T)   # keeps epoch
 
         self._x_cache = {}
         self._partition = list(range(new_T))
@@ -743,7 +749,7 @@ class TSDAlgorithm(MultiGPUEngine):
                    else np.random.randint(0, len(frames), size=(self.B,)))
             return self._as_index_array(frames)[idx]
 
-        # A sweep drains the queue, and refilling it starts a new epoch.
+        # A sweep drains the queue B frames at a time, then the queue is refilled.
         if not self._sweep_queue:
             order = list(frames)
             if mode == 'shuffled':
@@ -751,16 +757,26 @@ class TSDAlgorithm(MultiGPUEngine):
                         else np.random.permutation(len(order)).tolist())
                 order = [order[i] for i in perm]
             self._sweep_queue = order
-            self.epoch += 1
         active_set = self._sweep_queue[:self.B]
         self._sweep_queue = self._sweep_queue[self.B:]
         return self._as_index_array(active_set)
+
+    @property
+    def epoch(self):
+        """Passes over the sequence so far, the number of frames processed
+        divided by T. Each step adds (frames in the active set) / T, whatever
+        the sampling mode, so the value can be fractional. With T = 16 and
+        B = 4, for example, it is 0.25 after one step and 1.0 after four. A
+        rebin keeps it, up to rounding to a whole frame of the new binning.
+        """
+        return self._frames_processed / self.T
 
     def step(self, step_num):
         t_idx = self._select_indices()
         self._optimizer.zero_grad()
         avg_loss = float(self.update_batch(t_idx))   # Ψ, Γ and the optimizer step
         self.hidden_step(self.current_state(), self._last_frame_results)
+        self._frames_processed += len(t_idx)
         self.loss_history.append(avg_loss)
         self.log_status(step_num, avg_loss)
         return avg_loss, t_idx
