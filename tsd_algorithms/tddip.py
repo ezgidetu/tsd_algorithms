@@ -101,3 +101,7 @@ class TDDIPAlgorithm(TSDAlgorithm):
     def set_eval_mode(self):
         self.mapping_net.eval()
         self.image_net.eval()
+
+    def set_train_mode(self):
+        self.mapping_net.train()
+        self.image_net.train()

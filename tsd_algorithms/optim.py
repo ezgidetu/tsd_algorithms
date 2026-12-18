@@ -26,7 +26,7 @@ class StepContext(NamedTuple):
     operator from here instead of capturing it at construction, so that no
     optimizer owns the physics between steps.
 
-    Built by TSDAlgorithm.step_context().
+    Built by TSDAlgorithm._step_optimizer().
     """
 
     operator:   object                    # A, indexed per frame as operator[t]
@@ -283,7 +283,7 @@ class CGOptimizer(TSDOptimizer):
         if ctx is None:
             raise ValueError(
                 "CGOptimizer.step needs a StepContext carrying the forward "
-                "operator. TSDAlgorithm supplies one through step_context().")
+                "operator. TSDAlgorithm supplies one in _step_optimizer().")
         with torch.no_grad():
             for t in range(self.T):
                 if self.time_variant_grads[t] is None:

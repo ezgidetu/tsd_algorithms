@@ -270,21 +270,21 @@ def _worker_loop(init_dict, task_q, result_q):
         if not (isinstance(task, tuple) and task[0] == 'step'):
             continue
 
-        # batch_frames = this rank's share of the sampled batch (may repeat a
+        # share = this rank's share of the active set (may repeat a
         # frame under with-replacement sampling; may be empty — the rank then
         # contributes a zero θ-grad but still joins the all-reduce).
-        halo, batch_frames = task[1], task[2]
+        halo, share = task[1], task[2]
         algo._optimizer.zero_grad()
 
-        if algo.is_windowed_batch:
+        if algo.is_windowed:
             # Inject the boundary neighbor params main sent, then run the
-            # chunked windowed batch over this rank's share — its halo
+            # windowed path over this rank's share — its halo
             # regenerates x_{t±1} locally from the injected (replicated θ).
             for t_nb, phi_nb in halo.items():
                 algo._optimizer.time_variant_params[t_nb][0].copy_(phi_nb.to(dev))
-            frame_results = algo._windowed_batch(batch_frames, algo.current_state())
+            frame_results = algo._run_windowed(share, algo.current_state())
         else:
-            frame_results = {t: algo.update_frame(t) for t in batch_frames}
+            frame_results = {t: algo.update_frame(t) for t in share}
         frame_losses = {t: algo._frame_result_loss(frame_results[t])
                         for t in frame_results}
         torch.cuda.synchronize(dev)
@@ -326,8 +326,8 @@ class MultiGPUEngine:
     """Frame-parallel execution over GPUs for TSDAlgorithm.
 
     Used when every map is 'framewise' or 'windowed' (never 'global'); the
-    dispatch decision itself lives in TSDAlgorithm.update_batch.  Workers
-    spawn lazily on the first multi-GPU batch.
+    dispatch decision itself lives in TSDAlgorithm._run_active_set.  Workers
+    spawn lazily on the first distributed step.
     """
 
     # Spawn target — bench subclasses point this at their instrumented worker.
@@ -338,7 +338,7 @@ class MultiGPUEngine:
 
     # ---------- setup / teardown ----------
 
-    def _split_frames(self, T, n_gpus):
+    def _distribute_frames(self, T, n_gpus):
         """Frame → GPU assignment: contiguous blocks when any map couples
         neighbouring frames (edges handled by _halo_for_worker), else
         round-robin."""
@@ -605,12 +605,12 @@ class MultiGPUEngine:
         Returns (g_inv_flat | None, losses, frame_data).
         """
         block  = set(block_frames)
-        frames = [t for t in t_list if t in block]   # this rank's share of the batch
+        frames = [t for t in t_list if t in block]   # this rank's share of the active set
         with self._as_rank0():
             self._optimizer.zero_grad()
             state = self.current_state()
             if windowed:
-                fr = self._windowed_batch(frames, state)
+                fr = self._run_windowed(frames, state)
             else:
                 fr = {t: self.update_frame(t) for t in frames}
             torch.cuda.synchronize(self.device)
@@ -734,48 +734,37 @@ class MultiGPUEngine:
                 param = self._optimizer.time_variant_params[t][0]
                 param.copy_(value.to(param.device))
 
-    def _multi_gpu_batch(self, t_list):
-        """One-step SPMD batch.
-
-        Every rank computes its frame block; the θ-grad is all-reduced across
-        ranks (main = rank 0); each rank steps.  Variant grads gather to main
-        (tiny) so it keeps the full per-frame state for eval/save/output.
-        """
-        frame_lists   = self._worker_meta['frame_lists']
-        worker_frames = self._worker_meta['worker_frames']
-        windowed      = self.is_windowed_batch
-
-        # Every rank must join the same all_reduce collective each step, so all
-        # workers get a task; each computes only its share of the sampled batch
-        # (empty share → zero θ-grad contribution).
-        for i, blk in enumerate(worker_frames):
-            blk_set = set(blk)
-            share = [t for t in t_list if t in blk_set]
-            halo  = self._halo_for_worker(share) if windowed else {}
+    def _run_over_devices(self, t_list):
+        """Run one step over all devices, Ψ and Γ for every device's own
+        frames of the active set, the θ gradients summed over the devices,
+        and then the optimizer step. Returns the mean frame loss."""
+        windowed = self.is_windowed
+        # Every worker gets a task, even with an empty share, because every
+        # device must join the sum of the θ gradients.
+        for i, frames in enumerate(self._worker_meta['worker_frames']):
+            own = set(frames)
+            share = [t for t in t_list if t in own]
+            halo = self._halo_for_worker(share) if windowed else {}
             self._worker_task_qs[i].put(('step', halo, share))
 
-        main_g_inv, all_losses, all_frame_data = \
-            self._compute_local_block(frame_lists[0], t_list, windowed)
-
-        # ---- all-reduce θ-grad across all ranks (rank 0 = main) ----
+        theta_grad, losses, frame_data = self._compute_local_block(
+            self._worker_meta['frame_lists'][0], t_list, windowed)
         if self._has_inv:
             if self._use_nccl:
-                dist.all_reduce(main_g_inv, op=dist.ReduceOp.SUM)
-            self.set_time_invariant_grad_flat(main_g_inv)
+                dist.all_reduce(theta_grad, op=dist.ReduceOp.SUM)
+            self.set_time_invariant_grad_flat(theta_grad)
 
-        # ---- collect workers' variant grads / losses / DDS frame_data ----
-        all_vgrads = {}
+        variant_grads = {}
         for i in range(len(self._worker_result_qs)):
-            _, variant_grads, frame_losses, frame_data = self._await_result(i)
-            all_losses.update(frame_losses)
-            all_vgrads.update(variant_grads)
-            all_frame_data.update(frame_data)
+            _, worker_grads, worker_losses, worker_data = self._await_result(i)
+            variant_grads.update(worker_grads)
+            losses.update(worker_losses)
+            frame_data.update(worker_data)
 
-        self._fold_worker_results(t_list, all_vgrads, all_losses, all_frame_data)
-
-        # ---- main steps (θ all-reduced + all φ); no-inv already stepped ----
+        self._fold_worker_results(t_list, variant_grads, losses, frame_data)
+        # Each worker has already stepped its own copy of θ and its own frames.
+        # Without θ, as in DDS, the main process has stepped its frames too.
         if self._has_inv:
             self._apply_invariant_regularizer()
             self._opt_vars = self._step_optimizer()
-
-        return float(np.mean([all_losses[t] for t in t_list]))
+        return float(np.mean([losses[t] for t in t_list]))

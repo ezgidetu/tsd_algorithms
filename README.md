@@ -8,7 +8,7 @@ TD-DIP on 360 measured cone-beam views of the LavaLamp dataset, in real time bes
 
 Current algorithms:
 
-- **MIRT** — Motion compensated Iterative Reconstruction Technique. Nguyen, Anh-Tuan, et al. "MIRT: a simultaneous reconstruction and affine motion compensation technique for four dimensional computed tomography (4DCT)." arXiv:2402.04480 (2024).
+- **SAMCIRT** — Simultaneous Affine Motion-Compensated Image Reconstruction Technique, `mirt` in the code. Nguyen, Anh-Tuan, et al. "MIRT: a simultaneous reconstruction and affine motion compensation technique for four dimensional computed tomography (4DCT)." arXiv:2402.04480 (2024).
 - **TD-DIP** — Time-Dependent Deep Image Prior. Yoo, Jaejun, et al. "Time-dependent deep image prior for dynamic MRI." IEEE Transactions on Medical Imaging 40.12 (2021): 3337-3348.
 - **DDS** — Decomposed Diffusion Sampler. Chung, Hyungjin, et al. "Decomposed diffusion sampler for accelerating large-scale inverse problems." ICLR (2024).
 
@@ -33,5 +33,18 @@ recon, opt_vars, solver = mirt(A, y, config_path="config.yaml")
 Every algorithm shares the same entry point, so `tddip` and `dds` are called the same way. Example configs live in [configs/](configs/).
 
 Building the operator with `devices=[0, 1, 2, 3]` spreads the reconstruction across those GPUs, with no change to the algorithm.
+
+## Terminology
+
+- **State** $s = (\theta, \{\phi_t\}, \{h_t\})$: what the solver carries from one iteration to the next. $\theta$ is shared by all frames and held in `time_invariant_params`, such as the reference volume of SAMCIRT or the network weights of TD-DIP. $\phi_t$ belongs to frame $t$ and is held in `time_variant_params[t]`, such as the motion parameters of SAMCIRT. $h_t$ is a per-frame hidden state that changes from one iteration to the next without being fitted to the data, such as the noisy iterate of a diffusion sampler.
+- **Prior map** Ψ (`prior_map`): generates the frames $x_t$ from the state, for example by warping the reference volume (SAMCIRT) or by decoding a latent code with a network (TD-DIP).
+- **Data-consistency map** Γ (`data_consistency_map`): updates $\theta$ and $\phi_t$ so that the generated frames fit the measurements. It first computes the image-space gradient $A_t^\top(A_t x_t - y_t)$ in `upstream_grads` and then routes it to the state in `downstream_grads`.
+- **Hidden step** H (`hidden_step`): advances $h_t$ after the data update without looking at the data, for example one denoising step of a diffusion sampler. It does nothing for a method without a hidden state.
+- **Temporal scope**: which frames a map needs to compute frame $t$, declared for each map as `framewise` (frame $t$ only), `windowed` (a few neighboring frames, as for temporal TV or a prior that scores short clips) or `global` (the whole sequence). Attaching a regularizer that couples frames widens the scope automatically. The scope decides how the active set is drawn and how the frames are spread over the GPUs.
+- **Active set**: the subset of frames that one iteration updates, of size `active_set_size`. It is the frame analog of a batch in stochastic optimization.
+- **Chunk**: a contiguous block of `temporal_chunk_size` frames of the active set that a windowed map evaluates together, extended by `temporal_radius` neighboring frames on either side.
+- **Partition**: a contiguous piece of the sequence, of `partition_size` frames, that `run()` solves to the end before it starts the next one.
+
+They nest. A partition limits which frames are available, the active set is what one iteration takes from it, and chunks are how a windowed map works through that active set.
 
 This README is intentionally minimal and will be expanded.

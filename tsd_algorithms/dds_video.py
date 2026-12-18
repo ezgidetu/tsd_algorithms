@@ -20,12 +20,12 @@ an iteration simply wait. This module implements exactly that split,
 importing only the generic building blocks (TSDAlgorithm, CGOptimizer) that
 mirt.py/tddip.py also import — nothing from dds.py.
 
-When T exceeds the model's clip length (or VRAM), set
-``config.partition_size`` to the clip length: run() then solves the
-sequence in contiguous partitions, each replaying the full reverse trajectory.
-The noise is keyed by (seed, step, frame), so different partitions draw
-different noise and are not coupled to each other. Coupling across partitions
-is not implemented.
+A movie longer than the model's clip length needs no extra setting. Psi is
+windowed with the clip length as temporal_chunk_size, so each step processes
+the movie in clip-sized chunks, one in memory at a time, and spreads them over
+the devices. The noise is keyed by (seed, step, frame), so different clips draw
+different noise and are not coupled to each other. Coupling across clips is
+not implemented.
 
 Model contract (see DDSVideoAlgorithm._load_model / ._denoise_video):
     x_5d = x.unsqueeze(0).permute(0, 2, 1, 3, 4)   # (T,C,H,W) -> (1,C,T,H,W)
