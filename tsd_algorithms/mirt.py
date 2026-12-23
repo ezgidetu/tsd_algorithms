@@ -4,7 +4,6 @@ import torch
 import torch.nn.functional as F
 import yaml
 
-from tomosipo_dynamic.DynamicData import is_dynamic_data
 from tsd_algorithms.algo import TSDAlgorithm
 from tsd_algorithms.optim import GDOptimizer
 
@@ -130,9 +129,6 @@ class TranslationMotionOperator:
 
 class MIRTAlgorithm(TSDAlgorithm):
     def __init__(self, A, y, config):
-        if not isinstance(y[0] if is_dynamic_data(y) else y, torch.Tensor):
-            raise TypeError("MIRTAlgorithm requires y as torch tensors")
-
         self.config = config
         self.device = torch.device(config.device)
         self.vol_shape = tuple(A.domain_shape[1:])

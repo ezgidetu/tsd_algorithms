@@ -1,79 +1,60 @@
-"""Explicit regularizers for the TSD objective.
+"""Explicit regularizers of the regularized objective
 
-The regularized objective is
+    L_reg = 1/2 ||A X - Y||² + R_X(X) + R_Φ(Φ) + R_θ(θ).
 
-    L_reg := (1/2) ||A X - Y||^2 + R_X(X) + R_Phi(Phi) + R_theta(theta),
+R_X acts on the frames x_t, on each frame alone or coupled across the
+sequence, like a temporal total variation. R_Φ acts on the per frame
+parameters φ_t and R_θ on the shared parameter θ. Every term enters Γ through
+its gradient. The gradient of R_X is added to the image space gradient before
+it propagates to the parameters, the gradient of R_Φ to the per frame
+gradient, and the gradient of R_θ once all frames of the active set have
+contributed.
 
-where
-  R_X(X)       acts in image space; may be frame-decomposable
-               R_X(X) = sum_t R_x(x_t) or coupled across the sequence
-               (e.g. temporal total-variation).
-  R_Phi(Phi)   acts on the time-variant parameters Phi = {phi_t}.
-  R_theta(theta) acts on the time-invariant parameters theta.
-
-Gradients from R_X augment the upstream image-space gradient before
-downstream routing.  Gradients from R_Phi and R_theta are added directly
-to the corresponding parameter update inside data_consistency_map.
+Each term is lam times a sum over the elements it acts on, without
+normalization, so the weights of different terms are not comparable. The
+smoothed terms use h(d) = sqrt(d² + eps²), a differentiable absolute value.
 """
 
-import numpy as np
 import torch
-
 
 def _is_tensor(x):
     return isinstance(x, torch.Tensor)
-
-
-def _zeros_like(x):
-    return torch.zeros_like(x) if _is_tensor(x) else np.zeros_like(x)
-
 
 def _to_float(x):
     if _is_tensor(x):
         return float(x.detach().cpu().item())
     return float(x)
 
-
 def _match_type(x, like):
-    if _is_tensor(x) and _is_tensor(like):
-        return x.to(device=like.device, dtype=like.dtype, non_blocking=True)
-    return x
-
+    return x.to(device=like.device, dtype=like.dtype, non_blocking=True)
 
 def _smooth_norm(diff, eps):
-    """h(diff) = sum sqrt(diff^2 + eps^2)."""
-    if _is_tensor(diff):
-        return torch.sqrt(diff * diff + eps * eps).sum()
-    return np.sqrt(diff * diff + eps * eps).sum()
-
+    """Sum of h over the entries of diff."""
+    return torch.sqrt(diff * diff + eps * eps).sum()
 
 def _smooth_norm_grad(diff, eps):
-    """Gradient of h(diff) = sum sqrt(diff^2 + eps^2)."""
-    if _is_tensor(diff):
-        return diff / torch.sqrt(diff * diff + eps * eps)
-    return diff / np.sqrt(diff * diff + eps * eps)
-
-
-def _forward_diff(x, dim):
-    lo = [slice(None)] * x.ndim
-    hi = [slice(None)] * x.ndim
-    lo[dim] = slice(0, -1)
-    hi[dim] = slice(1, None)
-    return x[tuple(hi)] - x[tuple(lo)]
-
+    """Derivative of h at each entry of diff."""
+    return diff / torch.sqrt(diff * diff + eps * eps)
 
 def _add_forward_diff_adjoint_(grad, edge_grad, dim):
-    """Add D^T edge_grad for D x = x[i+1] - x[i]."""
-    lo = [slice(None)] * grad.ndim
-    hi = [slice(None)] * grad.ndim
-    lo[dim] = slice(0, -1)
-    hi[dim] = slice(1, None)
-    grad[tuple(lo)] -= edge_grad
-    grad[tuple(hi)] += edge_grad
+    """Add Dᵀ edge_grad to grad, where D is the forward difference along dim."""
+    n = grad.shape[dim]
+    grad.narrow(dim, 0, n - 1).sub_(edge_grad)
+    grad.narrow(dim, 1, n - 1).add_(edge_grad)
 
+def _first_diff_grad(prev, center, next_, eps):
+    """Derivative at center of Σ h(center - prev) + Σ h(next_ - center),
+    skipping a missing neighbor."""
+    grad = 0.0
+    if prev is not None:
+        grad = grad + _smooth_norm_grad(center - prev, eps)
+    if next_ is not None:
+        grad = grad - _smooth_norm_grad(next_ - center, eps)
+    return grad
 
 def _spatial_dim(x, axis_name):
-    """Map x/y/z notation to the last spatial dimensions of x."""
+    """The dimension of x for axis 'x', 'y' or 'z', counted from the last one,
+    or None when x has too few dimensions."""
     if axis_name == "x":
         return x.ndim - 1
     if axis_name == "y" and x.ndim >= 2:
@@ -82,39 +63,19 @@ def _spatial_dim(x, axis_name):
         return x.ndim - 3
     return None
 
-
-def _variant_param(algo, t, like=None):
-    if t < 0 or t >= getattr(algo, "T", 0):
+def _variant_param(algo, t, like):
+    if not 0 <= t < algo.T:
         return None
-
-    optimizer = getattr(algo, "_optimizer", None)
-    if optimizer is None or t >= len(optimizer.time_variant_params):
-        return None
-
-    params_t = optimizer.time_variant_params[t]
-    if not params_t:
-        return None
-
-    phi_t = params_t[0]
-    return _match_type(phi_t, like) if like is not None else phi_t
-
-
-# ---------------------------------------------------------------------------
-# Base interfaces
-# ---------------------------------------------------------------------------
-
+    return _match_type(algo._optimizer.time_variant_params[t][0], like)
 
 class TSDRegularizer:
-    """Marker root for all explicit regularizers."""
-    pass
-
+    """Base class of all explicit regularizers."""
 
 class ImageSpaceRegularizer(TSDRegularizer):
-    """R_X: acts on frame estimates x_t. Default returns zero."""
+    """R_X, acts on the frames x_t."""
 
-    # Temporal scope of grad_x_t.  The algorithm widens Γ's scope to this at
-    # init, so e.g. a temporal TV term automatically makes the
-    # data-consistency map 'windowed'.
+    # The frames grad_x_t reads. The algorithm widens the scope of Γ to it, so
+    # a temporal TV term makes the data consistency map 'windowed'.
     temporal_scope = 'framewise'
 
     def grad_x_t(self, x_t, t, algo):
@@ -127,28 +88,22 @@ class ImageSpaceRegularizer(TSDRegularizer):
 
 
 class SpatialRegularizer(ImageSpaceRegularizer):
-    """R_x: frame-decomposable, acts independently on each x_t."""
-    pass
+    """R_X term that acts on each frame alone."""
 
 
 class TemporalRegularizer(ImageSpaceRegularizer):
-    """R_seq: couples neighboring frames x_t."""
+    """R_X term that couples neighboring frames."""
     temporal_scope = 'windowed'
-    # How many neighbor frames on each side this term's stencil reads. The
-    # algorithm widens config.temporal_radius to the max declared by any
-    # attached coupling term, so the halo (single- and multi-GPU) is always
-    # at least this wide.
     required_temporal_radius = 1
 
 
 class VariantParamRegularizer(TSDRegularizer):
-    """R_Phi: acts on time-variant parameters phi_t.
+    """R_Φ, acts on the per frame parameters φ_t. 
 
-    Temporal scope of grad_phi_t, same convention as
-    ImageSpaceRegularizer.temporal_scope: a neighbor-coupled R_Phi term
-    (reading phi_{t-1}/phi_{t+1}) must declare 'windowed' so the algorithm
-    widens Gamma's scope and the multi-GPU engine ships fresh boundary
-    neighbors instead of assigning frames round-robin.
+    A term that reads neighboring φ_t declares temporal_scope 'windowed' and
+    its reach in required_temporal_radius. The algorithm then widens the scope
+    of Γ, and the multi GPU engine gives each device a contiguous run of frames
+    with fresh neighbors at its edges instead of dealing frames round robin.
     """
 
     temporal_scope = 'framewise'
@@ -164,7 +119,7 @@ class VariantParamRegularizer(TSDRegularizer):
 
 
 class InvariantParamRegularizer(TSDRegularizer):
-    """R_theta: acts on time-invariant parameters theta."""
+    """R_θ, acts on the shared parameter θ."""
 
     def grad_theta(self, theta, algo):
         del theta, algo
@@ -175,16 +130,9 @@ class InvariantParamRegularizer(TSDRegularizer):
         return 0.0
 
 
-ZeroRegularizer = ImageSpaceRegularizer  # no-op R_X term
-
-
-# ---------------------------------------------------------------------------
-# R_x and R_seq
-# ---------------------------------------------------------------------------
-
-
 class SmoothSpatialTV(SpatialRegularizer):
-    """R_x(x_t) = lam * sum_axis h(D_axis x_t)."""
+    """Smoothed spatial total variation, R_x(x_t) = lam * Σ_axis Σ h(D_axis x_t),
+    where D_axis is the forward difference along each axis in axes."""
 
     def __init__(self, lam=1.0, eps=1e-3, axes="xyz"):
         self.lam = float(lam)
@@ -192,21 +140,16 @@ class SmoothSpatialTV(SpatialRegularizer):
         self.axes = "".join(dict.fromkeys(axes.lower()))
 
     def _dims(self, x_t):
-        dims = []
-        for name in self.axes:
-            dim = _spatial_dim(x_t, name)
-            if dim is not None and dim not in dims:
-                dims.append(dim)
-        return dims
+        return [d for d in (_spatial_dim(x_t, name) for name in self.axes) if d is not None]
 
     def grad_x_t(self, x_t, t, algo):
         del t, algo
         if self.lam == 0.0:
             return 0.0
 
-        grad = _zeros_like(x_t)
+        grad = torch.zeros_like(x_t)
         for dim in self._dims(x_t):
-            diff = _forward_diff(x_t, dim)
+            diff = torch.diff(x_t, dim=dim)
             edge_grad = _smooth_norm_grad(diff, self.eps)
             _add_forward_diff_adjoint_(grad, edge_grad, dim)
         return self.lam * grad
@@ -215,37 +158,28 @@ class SmoothSpatialTV(SpatialRegularizer):
         del t, algo
         value = 0.0
         for dim in self._dims(x_t):
-            value = value + _smooth_norm(_forward_diff(x_t, dim), self.eps)
+            value = value + _smooth_norm(torch.diff(x_t, dim=dim), self.eps)
         return self.lam * _to_float(value)
 
 
 class SmoothTemporalTV(TemporalRegularizer):
-    """R_seq(x) = lam * sum_{t=1}^{T-1} h(x_t - x_{t-1})."""
+    """Smoothed temporal total variation, R_X(X) = lam * Σ_{t=1}^{T-1} Σ h(x_t - x_{t-1})."""
 
     def __init__(self, lam=1.0, eps=1e-3):
         self.lam = float(lam)
         self.eps = float(eps)
 
     def _cached_x(self, algo, t, like):
-        x_cache = getattr(algo, "_x_cache", {})
-        if t not in x_cache:
+        if t not in algo._x_cache:
             return None
-        return _match_type(x_cache[t], like)
+        return _match_type(algo._x_cache[t], like)
 
     def grad_x_t(self, x_t, t, algo):
         if self.lam == 0.0:
             return 0.0
 
-        grad = 0.0
-        x_prev = self._cached_x(algo, t - 1, x_t)
-        if x_prev is not None:
-            grad = grad + _smooth_norm_grad(x_t - x_prev, self.eps)
-
-        x_next = self._cached_x(algo, t + 1, x_t)
-        if x_next is not None:
-            grad = grad - _smooth_norm_grad(x_next - x_t, self.eps)
-
-        return self.lam * grad
+        return self.lam * _first_diff_grad(self._cached_x(algo, t - 1, x_t), x_t,
+                                           self._cached_x(algo, t + 1, x_t), self.eps)
 
     def loss_x_t(self, x_t, t, algo):
         x_next = self._cached_x(algo, t + 1, x_t)
@@ -254,14 +188,9 @@ class SmoothTemporalTV(TemporalRegularizer):
         return self.lam * _to_float(_smooth_norm(x_next - x_t, self.eps))
 
 
-# ---------------------------------------------------------------------------
-# R_Phi and R_theta
-# ---------------------------------------------------------------------------
-
-
 def _second_diff(algo, k, like):
-    """Central second difference phi_{k+1} - 2 phi_k + phi_{k-1}, or None when
-    either neighbour of k is out of range."""
+    """Second difference φ_{k+1} - 2 φ_k + φ_{k-1}, or None when a neighbor of
+    k is out of range."""
     phi_prev = _variant_param(algo, k - 1, like=like)
     phi_k    = _variant_param(algo, k,     like=like)
     phi_next = _variant_param(algo, k + 1, like=like)
@@ -271,23 +200,19 @@ def _second_diff(algo, k, like):
 
 
 class VariantSmoothDiff(VariantParamRegularizer):
-    """R_Phi(Phi), a smoothed finite-difference penalty on a motion trajectory.
+    """Smoothed difference penalty on the trajectory of φ_t, such as a motion.
 
-    order=1 (default): first differences, R_Phi(Phi) = lam * sum_{t=1}^{T-1}
-    h(phi_t - phi_{t-1}), penalizing the trajectory's velocity.
+    order=1 penalizes first differences, R_Φ(Φ) = lam * Σ_{t=1}^{T-1}
+    Σ h(φ_t - φ_{t-1}), the velocity of the trajectory.
 
-    order=2: central second differences, R_Phi(Phi) = lam * sum_t
-    h(phi_{t+1} - 2 phi_t + phi_{t-1}), penalizing its *curvature*
-    (acceleration) instead, so a constant-velocity ramp is left unpenalized
-    and only jitter/curvature is smoothed, the natural choice for a smooth
-    trajectory (linear sweep + gentle oscillation) that order=1 would
-    otherwise bias toward constant motion.
+    order=2 penalizes second differences, R_Φ(Φ) = lam * Σ_t
+    Σ h(φ_{t+1} - 2 φ_t + φ_{t-1}), its acceleration. A motion at constant
+    velocity costs nothing, so a smooth sweep is not pulled towards standstill
+    as with order=1.
 
-    This is a generic explicit temporal regularizer for any single
-    tensor-valued phi_t stored in ``optimizer.time_variant_params[t][0]``.
-    required_temporal_radius equals order (grad_phi_t(t) reads phi_{t-order..t+order}),
-    so the algorithm auto-widens config.temporal_radius to match under
-    multi-GPU.
+    Acts on φ_t = optimizer.time_variant_params[t][0]. grad_phi_t at frame t
+    reads φ from t - order to t + order, so required_temporal_radius equals
+    order.
     """
 
     temporal_scope = 'windowed'
@@ -305,20 +230,11 @@ class VariantSmoothDiff(VariantParamRegularizer):
             return 0.0
 
         if self.order == 1:
-            grad = 0.0
-            phi_prev = _variant_param(algo, t - 1, like=phi_t)
-            if phi_prev is not None:
-                grad = grad + _smooth_norm_grad(phi_t - phi_prev, self.eps)
+            return self.lam * _first_diff_grad(_variant_param(algo, t - 1, phi_t), phi_t,
+                                               _variant_param(algo, t + 1, phi_t), self.eps)
 
-            phi_next = _variant_param(algo, t + 1, like=phi_t)
-            if phi_next is not None:
-                grad = grad - _smooth_norm_grad(phi_next - phi_t, self.eps)
-
-            return self.lam * grad
-
-        # order == 2: phi_t enters the curvature terms centered at t-1, t,
-        # t+1 with weights +1, -2, +1 (the D^T D stencil of the
-        # second-difference operator).
+        # φ_t enters the second differences at t - 1, t and t + 1 with
+        # weights 1, -2 and 1, the stencil of DᵀD.
         grad = 0.0
         d_prev = _second_diff(algo, t - 1, phi_t)
         if d_prev is not None:
@@ -345,7 +261,7 @@ class VariantSmoothDiff(VariantParamRegularizer):
 
 
 class VariantL2(VariantParamRegularizer):
-    """R_Phi(phi_t) = 0.5 * lam * ||phi_t||_2^2, applied per frame."""
+    """R_Φ(Φ) = 0.5 * lam * Σ_t ||φ_t||², applied per frame."""
 
     def __init__(self, lam=1.0):
         self.lam = float(lam)
@@ -360,7 +276,7 @@ class VariantL2(VariantParamRegularizer):
 
 
 class InvariantL2(InvariantParamRegularizer):
-    """R_theta(theta) = 0.5 * lam * ||theta||_2^2."""
+    """R_θ(θ) = 0.5 * lam * ||θ||²."""
 
     def __init__(self, lam=1.0):
         self.lam = float(lam)
@@ -377,7 +293,6 @@ class InvariantL2(InvariantParamRegularizer):
 __all__ = [
     "TSDRegularizer",
     "ImageSpaceRegularizer",
-    "ZeroRegularizer",
     "SpatialRegularizer",
     "TemporalRegularizer",
     "VariantParamRegularizer",

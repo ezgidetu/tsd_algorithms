@@ -1,23 +1,29 @@
 from pathlib import Path
 
 import h5py
+import numpy as np
 import tifffile
 import tomosipo_dynamic as tsd
 import torch
 
 
-def lavalamp(path):
-    """Load the LavaLamp views as a cone beam ScanGeometry and its view stream.
+def lavalamp(path, views=None):
+    """Load views of the LavaLamp scan as a view stream over their cone beam
+    ScanGeometry.
 
-    The views keep their acquisition order, calibrated geometry and
-    acquisition times, so ``sg.rebin`` sets the frames and ``y`` follows.
-    Lengths are in units of 0.5 mm voxels.
+    views selects views of the file by position, all by default. Each view
+    keeps its calibrated geometry and acquisition time, so rebinning
+    y.geometry sets the frames and y follows. Also returns the size (z, y, x)
+    of the volume the geometry is calibrated for, to pass as size to the
+    volume geometry.
     """
+    idx = slice(None) if views is None else np.asarray(views)
     with h5py.File(path, "r") as f:
-        views = f["projections"][()]
-        sg = tsd.scan_vec(pg_type="cone", det_shape=views.shape[1:],
-                          pg_vectors=f["vectors"][()], timestamps=f["time_s"][()])
-    return sg, tsd.dynamic_data(sg, torch.from_numpy(views.transpose(1, 0, 2).copy()))
+        projections = f["projections"][()][idx]
+        sg = tsd.scan_vec(pg_type="cone", det_shape=projections.shape[1:],
+                          pg_vectors=f["vectors"][()][idx], timestamps=f["time_s"][()][idx])
+        size = tuple(float(s) for s in f.attrs["volume_shape_zyx"])
+    return tsd.dynamic_data(sg, torch.from_numpy(projections.transpose(1, 0, 2).copy())), size
 
 
 def walnut(path):

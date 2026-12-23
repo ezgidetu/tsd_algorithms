@@ -30,9 +30,7 @@ def interpolate_frames(values, old_centers, new_centers):
     """
     if len(values) == 1:
         # Nothing to blend, so each new frame gets its own copy of the one value.
-        first = values[0]
-        return [first.clone() if isinstance(first, torch.Tensor) else first.copy()
-                for _ in new_centers]
+        return [values[0].clone() for _ in new_centers]
     last = len(old_centers) - 2
     resampled = []
     for c in new_centers:
@@ -89,19 +87,14 @@ class TSDAlgorithm(MultiGPUEngine):
         # Active set size B, the number of frames that contribute to one iteration.
         self.B = getattr(config, "active_set_size", A.num_bins)
 
-        if is_dynamic_data(y):
-            # Frames are read on demand, so the host holds only the active ones.
-            self.backend = "torch" if isinstance(y[0], torch.Tensor) else "numpy"
-        elif isinstance(y, torch.Tensor):
-            self.backend = "torch"
-            if y.device.type == "cpu" and not y.is_pinned():
-                self._y = y.pin_memory()
-        elif isinstance(y, np.ndarray):
-            self.backend = "numpy"
-        else:
+        if isinstance(y, np.ndarray):
+            y = torch.from_numpy(y)
+        if isinstance(y, torch.Tensor):
+            is_pinnable = torch.cuda.is_available() and y.device.type == "cpu" and not y.is_pinned()
+            self._y = y.pin_memory() if is_pinnable else y
+        elif not is_dynamic_data(y):
             raise TypeError(f"Unsupported data type for y: {type(y)!r}. "
                             "Expected torch.Tensor, np.ndarray or DynamicData.")
-        self.is_torch = self.backend == "torch"
         self.no_grad_ctx = torch.no_grad()
 
         # A plain torch optimizer is wrapped, so the rest always sees a TSDOptimizer.
@@ -146,7 +139,7 @@ class TSDAlgorithm(MultiGPUEngine):
 
         # Distribute the frames over the devices only if every map can be distributed.
         # A global map cannot, and a windowed Ψ needs at least two chunks.
-        is_multi_gpu = self.is_torch and len(A.devices) > 1
+        is_multi_gpu = len(A.devices) > 1
         is_prior_map_distributable = (
             self.prior_map_temporal_scope == 'framewise'
             or (self.prior_map_temporal_scope == 'windowed' and self.T > self.temporal_chunk_size))
@@ -194,9 +187,9 @@ class TSDAlgorithm(MultiGPUEngine):
 
     def upstream_grads(self, x_t, t):
         A_t = self._A[t]
-        dev = self.device_for(t) if self.is_torch else None
-        y_t = self._y[t].to(dev, non_blocking=True) if self.is_torch else self._y[t]
-        M_t = y_t.numel() if self.is_torch else y_t.size
+        dev = self.device_for(t)
+        y_t = torch.as_tensor(self._y[t]).to(dev, non_blocking=True)
+        M_t = y_t.numel()
         with self.no_grad_ctx:
             residual = A_t(x_t) - y_t
             grad_x_t = A_t.T(residual)
@@ -242,9 +235,7 @@ class TSDAlgorithm(MultiGPUEngine):
         is the term divided by a constant. It then follows the objective when
         every frame has the same M_t, but weights the frames differently when
         the bins differ in size."""
-        if self.is_torch:
-            return float(torch.mean(residual_t * residual_t).detach().item())
-        return float(np.mean(residual_t * residual_t, dtype=np.float64))
+        return float(torch.mean(residual_t * residual_t).detach().item())
 
     def total_loss(self, residual_t, x_t, t):
         loss = self.data_loss(residual_t)
@@ -362,27 +353,23 @@ class TSDAlgorithm(MultiGPUEngine):
                 # Each device draws an equal share of B from its own frames, and
                 # the remainder goes to randomly chosen devices.
                 rem = self.B % n_dev
-                extra = set((torch.randperm(n_dev)[:rem] if self.is_torch
-                             else np.random.permutation(n_dev)[:rem]).tolist())
+                extra = set(torch.randperm(n_dev)[:rem].tolist())
                 picks = []
                 for w in range(n_dev):
                     blk = [t for t in frames if t % n_dev == w]
                     b = self.B // n_dev + (1 if w in extra else 0)
                     if blk and b:
-                        idx = (torch.randint(0, len(blk), (b,)).tolist() if self.is_torch
-                               else np.random.randint(0, len(blk), size=b).tolist())
+                        idx = torch.randint(0, len(blk), (b,)).tolist()
                         picks.extend(blk[i] for i in idx)
                 return self._as_index_array(picks)
-            idx = (torch.randint(0, len(frames), (self.B,), device=self.device) if self.is_torch
-                   else np.random.randint(0, len(frames), size=(self.B,)))
+            idx = torch.randint(0, len(frames), (self.B,), device=self.device)
             return self._as_index_array(frames)[idx]
 
         # Take the next B frames of the sweep, and start a new sweep when done.
         if not self._sweep_queue:
             order = list(frames)
             if mode == 'shuffled':
-                perm = (torch.randperm(len(order)).tolist() if self.is_torch
-                        else np.random.permutation(len(order)).tolist())
+                perm = torch.randperm(len(order)).tolist()
                 order = [order[i] for i in perm]
             self._sweep_queue = order
         active_set = self._sweep_queue[:self.B]
@@ -390,8 +377,7 @@ class TSDAlgorithm(MultiGPUEngine):
         return self._as_index_array(active_set)
 
     def _as_index_array(self, frames):
-        return (torch.tensor(frames, dtype=torch.long, device=self.device)
-                if self.is_torch else np.asarray(frames, dtype=np.int64))
+        return torch.tensor(frames, dtype=torch.long, device=self.device)
 
     def log_status(self, step, loss):
         if step % getattr(self._config, "save_period", 20) == 0:
@@ -511,8 +497,6 @@ class TSDAlgorithm(MultiGPUEngine):
             frame_result = frame_result.get("loss", 0.0)
         if isinstance(frame_result, torch.Tensor):
             return float(frame_result.detach().cpu().item())
-        if isinstance(frame_result, np.ndarray):
-            return float(frame_result.item())
         if frame_result is None:
             return 0.0
         return float(frame_result)
@@ -543,7 +527,7 @@ class TSDAlgorithm(MultiGPUEngine):
             frame_lists = [list(range(self.T))] + [[] for _ in range(n - 1)]
         self._A.assign_frames(frame_lists)
 
-        if not self.is_torch or self.frame_state_residency != 'device':
+        if self.frame_state_residency != 'device':
             return
         # φ_t goes to frame t's device. When distributed, the workers hold their
         # own frames, so the main process keeps all of its copies on its device,
@@ -601,11 +585,9 @@ class TSDAlgorithm(MultiGPUEngine):
 
         if is_dynamic_data(x_gt):
             recon = dynamic_data(geometry=x_gt.geometry,
-                                 frame_fn=lambda t: frame(t).cpu().numpy() if self.is_torch else frame(t))
-        elif self.is_torch:
-            recon = torch.stack([frame(t).to(self.device) for t in range(self.T)])
+                                 frame_fn=lambda t: frame(t).cpu().numpy())
         else:
-            recon = np.stack([frame(t) for t in range(self.T)])
+            recon = torch.stack([frame(t).to(self.device) for t in range(self.T)])
         if x_gt is None:
             return recon, None
         return recon, metric_fn(recon, x_gt, T=self.T, algo=self)
@@ -673,8 +655,6 @@ class TSDAlgorithm(MultiGPUEngine):
         pass
 
     def _check_checkpointable(self):
-        if not self.is_torch:
-            raise NotImplementedError("save_state/load_state support the torch backend only.")
         if self._is_distributed_over_devices and not self.is_theta_trainable:
             # Without θ, each rank holds only its own frames' state, so the
             # main process cannot save it.
@@ -775,8 +755,7 @@ class TSDAlgorithm(MultiGPUEngine):
         old_T, old_c = self.T, sg.frame_centers
         self._A.rebin(*args, **kwargs)
         new_T, new_c = self._A.num_bins, sg.frame_centers
-        slots = [[p[k].detach().to(self.device) if isinstance(p[k], torch.Tensor)
-                  else np.asarray(p[k]) for p in tvp] for k in range(len(tvp[0]))]
+        slots = [[p[k].detach().to(self.device) for p in tvp] for k in range(len(tvp[0]))]
         slots = [interpolate_frames(s, old_c, new_c) for s in slots]
         self._optimizer.time_variant_params = [[s[t] for s in slots] for t in range(new_T)]
         self._optimizer.time_variant_grads  = [None] * new_T

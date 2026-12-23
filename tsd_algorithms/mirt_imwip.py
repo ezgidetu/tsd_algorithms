@@ -81,21 +81,14 @@ class MIRTImWIPAlgorithm(TSDAlgorithm):
         self._M_cache = None
         self._M_cache_key = None
 
-        # Decide backend for internal vars *from y* before calling super
-        is_torch_backend = isinstance(y, torch.Tensor)
-
         if n_motion_params is None:
             # Translation-only default: one parameter per non-singleton axis.
             n_motion_params = sum(s > 1 for s in self.shape)
 
-        if is_torch_backend:
-            device = getattr(config, "device",
-                             torch.device("cuda" if torch.cuda.is_available() else "cpu"))
-            self.x = torch.zeros(self.N, dtype=torch.float32, device=device)
-            new_p = lambda: torch.zeros(n_motion_params, dtype=torch.float32, device=device)
-        else:
-            self.x = np.zeros(self.N, dtype=np.float32)
-            new_p = lambda: np.zeros(n_motion_params, dtype=np.float32)
+        device = getattr(config, "device",
+                         torch.device("cuda" if torch.cuda.is_available() else "cpu"))
+        self.x = torch.zeros(self.N, dtype=torch.float32, device=device)
+        new_p = lambda: torch.zeros(n_motion_params, dtype=torch.float32, device=device)
 
         # p_t lives only in the optimizer's per-frame slot, phi_t of the backbone.
         optimizer = GDOptimizer(
@@ -108,10 +101,8 @@ class MIRTImWIPAlgorithm(TSDAlgorithm):
         super().__init__(A, y, optimizer=optimizer, config=config)
 
     def _to_numpy(self, t: torch.Tensor) -> np.ndarray:
-        """Detach and move tensor to CPU numpy. No-op for numpy arrays."""
-        if isinstance(t, torch.Tensor):
-            return t.detach().cpu().numpy()
-        return np.asarray(t)
+        """Detach and move tensor to CPU numpy."""
+        return t.detach().cpu().numpy()
 
     def _motion_params(self):
         """The per-frame slots stacked into one (T, n) array."""
@@ -130,47 +121,29 @@ class MIRTImWIPAlgorithm(TSDAlgorithm):
         return self._M_cache
 
     def prior_map(self, t, state=None, requires_grad=False):
-        """
-        Evaluate the framewise prior map from current x and motion_params.
-
-        Returns:
-            - torch.Tensor on self.device if backend is torch
-            - np.ndarray if backend is numpy
-        """
+        """Evaluate the framewise prior map from current x and motion_params,
+        as a torch.Tensor on self.device."""
         del state, requires_grad
         M_cur = self._get_M()
         M_t = M_cur.ops[t]
 
-        if self.is_torch:
-            x_np  = self._to_numpy(self.x)
-            xt_np = np.asarray(M_t @ x_np, dtype=np.float32)
-            return torch.from_numpy(xt_np).view(*self.shape).to(self.device), None
-
-        xt_flat = np.asarray(M_t @ self.x, dtype=np.float32)
-        return xt_flat.reshape(self.shape), None
+        x_np  = self._to_numpy(self.x)
+        xt_np = np.asarray(M_t @ x_np, dtype=np.float32)
+        return torch.from_numpy(xt_np).view(*self.shape).to(self.device), None
 
     def downstream_grads(self, x_t, grad_x_t, t):
         M_cur = self._get_M()
         M_t   = M_cur.ops[t]
 
-        if self.is_torch:
-            gx_np = self._to_numpy(grad_x_t).ravel().astype(np.float32)
-            x_np  = self._to_numpy(self.x)
+        gx_np = self._to_numpy(grad_x_t).ravel().astype(np.float32)
+        x_np  = self._to_numpy(self.x)
 
-            grad_x0_np = np.asarray(M_t.T @ gx_np, dtype=np.float32)
-            grad_x0    = torch.from_numpy(grad_x0_np).to(self.device)
+        grad_x0_np = np.asarray(M_t.T @ gx_np, dtype=np.float32)
+        grad_x0    = torch.from_numpy(grad_x0_np).to(self.device)
 
-            dMx_op     = imwip.diff(M_t, x_np, to=self.motion_dof)[0]
-            grad_p_np  = np.asarray(dMx_op.T @ gx_np, dtype=np.float32)
-            grad_param = torch.from_numpy(grad_p_np).to(self.device)
-
-        else:
-            gx = np.asarray(grad_x_t, dtype=np.float32).ravel()
-
-            grad_x0 = np.asarray(M_t.T @ gx, dtype=np.float32)
-
-            dMx_op    = imwip.diff(M_t, self.x, to=self.motion_dof)[0]
-            grad_param = np.asarray(dMx_op.T @ gx, dtype=np.float32)
+        dMx_op     = imwip.diff(M_t, x_np, to=self.motion_dof)[0]
+        grad_p_np  = np.asarray(dMx_op.T @ gx_np, dtype=np.float32)
+        grad_param = torch.from_numpy(grad_p_np).to(self.device)
 
         self._optimizer.accumulate_grad(t, [grad_x0], [grad_param])
     

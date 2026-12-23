@@ -1,8 +1,8 @@
 import importlib
-import yaml
-import torch
-import torch.optim as optim
 from types import SimpleNamespace
+
+import torch
+import yaml
 
 from tsd_algorithms.algo import TSDAlgorithm
 from tsd_algorithms.optim import AdamOptimizer
@@ -39,12 +39,19 @@ def tddip(A, y, config_path=None, config=None, x_gt=None, solver=None):
 
 
 class TDDIPAlgorithm(TSDAlgorithm):
+    """Time dependent deep image prior. Frame t is x_t = G_W(z_t), one decoder
+    whose weights W are the time invariant parameters θ, applied to a latent
+    code z_t per frame. The latents are fixed, so there are no per frame
+    parameters, and there is no hidden state."""
+
     def __init__(self, A, y, model, config):
+        if config.ndim not in (2, 3):
+            raise ValueError(f"Unsupported ndim={config.ndim}, expected 2 or 3.")
         self.config = config
         self.latent_dim = config.latent_dim
         self.device = torch.device(config.device)
 
-        # TODO: implement a function to select latent space given the type of the manifold (line, circle, helix)
+        # The latents lie on a straight line between two random endpoints.
         z_start = torch.randn(self.latent_dim, device=self.device)
         if A.num_bins > 1:
             z_end = torch.randn(self.latent_dim, device=self.device)
@@ -55,6 +62,8 @@ class TDDIPAlgorithm(TSDAlgorithm):
         else:
             self.z = z_start.unsqueeze(0)
 
+        # G_W is a mapping network from z_t to a style volume, followed by a
+        # convolutional decoder.
         if config.ndim == 2:
             self.mapping_net = model.MappingNet(config).to(self.device)
             self.image_net   = model.Net(config).to(self.device)
@@ -63,7 +72,7 @@ class TDDIPAlgorithm(TSDAlgorithm):
             self.image_net   = model.Net3D(config).to(self.device)
 
         net_params = list(self.mapping_net.parameters()) + list(self.image_net.parameters())
-        optimizer = AdamOptimizer(net_params, optim.Adam(net_params, lr=config.lr))
+        optimizer = AdamOptimizer(net_params, torch.optim.Adam(net_params, lr=config.lr))
 
         super().__init__(
             A, y, optimizer=optimizer, config=config,
@@ -75,16 +84,8 @@ class TDDIPAlgorithm(TSDAlgorithm):
         )
 
     def prior_map(self, t, state=None, requires_grad=False):
-        del state
-        z_t = self.z[t]
-        style_vec = self.mapping_net(z_t)
         S = self.config.style_size
-        if self.config.ndim == 2:
-            style = style_vec.view(1, 1, S, S)
-        elif self.config.ndim == 3:
-            style = style_vec.view(1, 1, S, S, S)
-        else:
-            raise ValueError(f"Unsupported ndim={self.config.ndim}; expected 2 or 3.")
+        style = self.mapping_net(self.z[t]).view(1, 1, *[S] * self.config.ndim)
 
         x_t = self.image_net(style).squeeze(0)
         if requires_grad:
@@ -92,11 +93,11 @@ class TDDIPAlgorithm(TSDAlgorithm):
         else:
             x_t = x_t.detach()
 
-        x_t = x_t.squeeze(0) if self.config.ndim == 3 else x_t
+        x_t = x_t.squeeze(0) if self.config.ndim == 3 else x_t   # drop the channel axis
         return x_t, None
 
     def downstream_grads(self, x_t, grad_x_t, t):
-        x_t.backward(grad_x_t, retain_graph=False)
+        x_t.backward(grad_x_t)
 
     def set_eval_mode(self):
         self.mapping_net.eval()
