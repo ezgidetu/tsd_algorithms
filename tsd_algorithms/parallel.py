@@ -1,14 +1,15 @@
 """Multi GPU engine of TSDAlgorithm, which distributes the frames over the GPUs.
 
-It works like data parallel training with frames in place of training samples.
-Every GPU holds a copy of the time invariant parameters θ, computes the
-gradients of its own frames, and the θ gradients are summed over the GPUs
-before every step. Everything attached to a frame index, the per frame
-parameters φ_t, the hidden states h_t, the projectors and the measurements,
-lives only on the GPU that owns that frame.
+It follows the data parallel scheme of PyTorch's DistributedDataParallel, with
+frames in place of training samples. Every GPU holds a copy of the time
+invariant parameters θ and computes the gradients of its own frames. The θ
+gradients are then summed with one all reduce after all frames, so θ may also
+have analytic gradients. Everything attached to a frame index,
+the per frame parameters φ_t, the hidden states h_t, the projectors and the
+measurements, lives only on the GPU that owns that frame.
 
 With N devices the engine spawns N - 1 worker processes. The main process is
-rank 0 and computes the frames of devices[0] itself (_compute_local_block), so
+rank 0 and computes the frames of devices[0] itself (_compute_local_shard), so
 it takes part in every step instead of only coordinating.
 
 At startup θ, φ, h and y are published once through shared memory and read
@@ -106,14 +107,14 @@ def _worker_loop(init_dict, task_q, result_q):
         if kind != 'step':
             raise ValueError(f"unknown task {kind!r}")
 
-        # The share may repeat a frame when sampling with replacement, and may be
-        # empty. An empty share still joins the sum of the θ gradients.
-        neighbors, share = args
+        # The shard may repeat a frame when sampling with replacement, and may be
+        # empty. An empty shard still joins the sum of the θ gradients.
+        neighbors, shard = args
         # φ_t of the frames just outside this rank's block, so the windowed
         # path can regenerate those x_t.
         for t, phi_t in neighbors.items():
             algo._optimizer.time_variant_params[t][0].copy_(phi_t.to(dev))
-        frame_results, frame_losses = _compute_share(algo, share)
+        frame_results, frame_losses = _compute_shard(algo, shard)
 
         variant_grads = {}
         if not has_inv:
@@ -136,14 +137,14 @@ def _worker_loop(init_dict, task_q, result_q):
         result_q.put((device_id, variant_grads, frame_losses, {}))
 
 
-def _compute_share(algo, share):
-    """Ψ and Γ on one rank's share of the active set, for the workers and for
+def _compute_shard(algo, shard):
+    """Ψ and Γ on one rank's shard of the active set, for the workers and for
     main as rank 0. Returns the frame results and their losses."""
     algo._optimizer.zero_grad()
     if algo.is_windowed:
-        frame_results = algo._run_windowed(share, algo.current_state())
+        frame_results = algo._run_windowed(shard, algo.current_state())
     else:
-        frame_results = {t: algo.update_frame(t) for t in share}
+        frame_results = {t: algo.update_frame(t) for t in shard}
     torch.cuda.synchronize(algo.device)
     return frame_results, {t: algo._frame_result_loss(r) for t, r in frame_results.items()}
 
@@ -183,7 +184,7 @@ def _worker_boot(init_dict):
     config_worker = SimpleNamespace(**init_dict['config_dict'])
     config_worker.device      = dev
     config_worker.gpu_num     = device_id   # read by dds_video
-    config_worker.active_set_size = init_dict['active_set_size']   # the global B, not this rank's share
+    config_worker.active_set_size = init_dict['active_set_size']   # the global B, not this rank's shard
 
     algo_cls = getattr(importlib.import_module(init_dict['algo_cls_module']),
                        init_dict['algo_cls_name'])
@@ -293,7 +294,7 @@ class MultiGPUEngine:
     def _distribute_frames(self, T, n_gpus):
         """Assign the frames to the GPUs. Contiguous blocks when any map couples
         neighboring frames, with the neighbors at the edges sent by
-        _halo_for_worker, otherwise round robin."""
+        _edge_neighbors, otherwise round robin."""
         coupled = any(scope != 'framewise' for scope in
                       (self.prior_map_temporal_scope,
                        self.data_consistency_map_temporal_scope,
@@ -468,18 +469,18 @@ class MultiGPUEngine:
             config_dict.setdefault('lr_var', self._optimizer.lrvar)
         return config_dict
 
-    def _run_over_devices(self, t_list):
+    def _distributed_step(self, t_list):
         """Run one step over all devices. Ψ and Γ run on every device's own
         frames of the active set, the θ gradients are summed over the devices,
         then the optimizer steps. Returns the mean frame loss."""
-        shares = [[t for t in t_list if t in own] for own in map(set, self._frame_lists)]
-        # Every worker gets a task, even with an empty share, because every
+        shards = [[t for t in t_list if t in own] for own in map(set, self._frame_lists)]
+        # Every worker gets a task, even with an empty shard, because every
         # device must join the sum of the θ gradients.
-        for worker, share in zip(self._workers, shares[1:]):
-            neighbors = self._halo_for_worker(share) if self.is_windowed else {}
-            worker.task_q.put(('step', neighbors, share))
+        for worker, shard in zip(self._workers, shards[1:]):
+            neighbors = self._edge_neighbors(shard) if self.is_windowed else {}
+            worker.task_q.put(('step', neighbors, shard))
 
-        theta_grad, losses, frame_data = self._compute_local_block(shares[0])
+        theta_grad, losses, frame_data = self._compute_local_shard(shards[0])
         if self._has_inv:
             if self._use_nccl:
                 dist.all_reduce(theta_grad, op=dist.ReduceOp.SUM)
@@ -492,7 +493,7 @@ class MultiGPUEngine:
             losses.update(worker_losses)
             frame_data.update(worker_data)
 
-        self._fold_worker_results(t_list, variant_grads, losses, frame_data)
+        self._merge_worker_results(t_list, variant_grads, losses, frame_data)
         # Each worker has already stepped its own copy of θ and its own frames.
         # Without θ, as in DDS, the main process has stepped its frames too.
         if self._has_inv:
@@ -500,7 +501,7 @@ class MultiGPUEngine:
             self._opt_vars = self._step_optimizer()
         return float(np.mean([losses[t] for t in t_list]))
 
-    def _halo_for_worker(self, frames):
+    def _edge_neighbors(self, frames):
         """The per frame parameters at the boundary of a contiguous block, read
         from main's state after the last step.
 
@@ -519,13 +520,13 @@ class MultiGPUEngine:
         return {t: self._optimizer.time_variant_params[t][0].detach().cpu()
                 for t in neighbors if 0 <= t < self.T}
 
-    def _compute_local_block(self, frames):
-        """Rank 0's share of the step, run in the main process on the single
+    def _compute_local_shard(self, frames):
+        """Rank 0's shard of the step, run in the main process on the single
         device operator of devices[0]. Main holds every φ_t, so it needs no
         neighbors sent. Returns (flat θ gradient or None, losses, frame_data).
         """
         with self._as_rank0():
-            fr, losses = _compute_share(self, frames)
+            fr, losses = _compute_shard(self, frames)
             g_inv = self.get_time_invariant_grad_flat() if self._has_inv else None
 
             frame_data = {}
@@ -587,7 +588,7 @@ class MultiGPUEngine:
             )
         return res
 
-    def _fold_worker_results(self, t_list, all_vgrads, all_losses, all_frame_data):
+    def _merge_worker_results(self, t_list, all_vgrads, all_losses, all_frame_data):
         """Fold the workers' results into main's state, so main holds the full
         per frame sequence for evaluation, checkpoints and output."""
         # Per frame gradients of the workers' frames, main's own are already set.

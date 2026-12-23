@@ -391,7 +391,7 @@ class TSDAlgorithm(MultiGPUEngine):
         if self._is_distributed_over_devices:
             if self._workers is None:
                 self._setup_workers()
-            return self._run_over_devices(t_list) # parallel.py
+            return self._distributed_step(t_list) # parallel.py
 
         return self._run_on_one_device(t_list)
 
