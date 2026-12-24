@@ -317,6 +317,8 @@ class TSDAlgorithm(MultiGPUEngine):
 
     def step(self, step_num):
         t_idx = self._select_indices()
+        if len(t_idx) == 0:
+            raise RuntimeError("The active set is empty, check active_set_size.")
         self._optimizer.zero_grad()
         avg_loss = float(self._run_active_set(t_idx))   # Ψ, Γ and the optimizer step
         self.hidden_step(self.current_state(), self._last_frame_results)
@@ -348,17 +350,18 @@ class TSDAlgorithm(MultiGPUEngine):
                 else getattr(self._config, 'frame_sampling', 'random'))
 
         if mode == 'random':
-            n_dev = len(self._A.devices)
-            if n_dev > 1:
-                # Each device draws an equal share of B from its own frames, and
-                # the remainder goes to randomly chosen devices.
-                rem = self.B % n_dev
-                extra = set(torch.randperm(n_dev)[:rem].tolist())
+            # The devices that own frames of the partition each draw an equal
+            # share of B from their own frames, and the remainder goes to
+            # randomly chosen ones among them.
+            blocks = [[t for t in frames if t in own] for own in map(set, self._A.frame_lists())]
+            blocks = [blk for blk in blocks if blk]
+            if len(blocks) > 1:
+                base, rem = divmod(self.B, len(blocks))
+                extra = set(torch.randperm(len(blocks))[:rem].tolist())
                 picks = []
-                for w in range(n_dev):
-                    blk = [t for t in frames if t % n_dev == w]
-                    b = self.B // n_dev + (1 if w in extra else 0)
-                    if blk and b:
+                for w, blk in enumerate(blocks):
+                    b = base + (1 if w in extra else 0)
+                    if b:
                         idx = torch.randint(0, len(blk), (b,)).tolist()
                         picks.extend(blk[i] for i in idx)
                 return self._as_index_array(picks)

@@ -12,12 +12,13 @@ With N devices the engine spawns N - 1 worker processes. The main process is
 rank 0 and computes the frames of devices[0] itself (_compute_local_shard), so
 it takes part in every step instead of only coordinating.
 
-At startup θ, φ, h and y are published once through shared memory and read
-once by each worker. In every step each rank receives one 'step' task over a
-queue, the θ gradients are summed over the ranks with an NCCL all reduce, and
-each worker returns its losses and per frame gradients, so main holds the full
-sequence for evaluation and checkpoints. A method without θ, like DDS, skips
-the all reduce, since its per frame step is local.
+At startup θ, φ and h are published once through shared memory and read once
+by each worker, together with the measurements of the worker's own frames. In
+every step each rank receives one 'step' task over a queue, the θ gradients are
+summed over the ranks with an NCCL all reduce, and each worker returns its
+losses and per frame gradients, so main holds the full sequence for evaluation
+and checkpoints. A method without θ, like DDS, skips the all reduce, since its
+per frame step is local.
 
 When every map is framewise the frames are dealt round robin. When any map 
 is windowed each GPU gets a contiguous block, so the temporal coupling stays 
@@ -41,7 +42,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as _mp
 
-from tomosipo_dynamic.DynamicData import is_dynamic_data
+from tomosipo_dynamic.DynamicData import dynamic_data
 
 # How long main waits for a worker's result before checking that the worker is
 # still alive. A worker that is only slow keeps being waited on.
@@ -179,7 +180,10 @@ def _worker_boot(init_dict):
     torch.cuda.set_device(device_id)   # the default device of this rank, which NCCL uses
     A_cls = getattr(importlib.import_module(init_dict['A_cls_module']), init_dict['A_cls_name'])
     A_worker = A_cls(**init_dict['A_init_args'], devices=[device_id])
-    y_tensor = torch.from_numpy(y_np)
+    # This rank holds only its own frames of y, read by their global index.
+    y_block = torch.from_numpy(y_np).pin_memory()
+    position = {t: i for i, t in enumerate(init_dict['y_frames'])}
+    y_worker = dynamic_data(A_worker.scan_geometry, frame_fn=lambda t: y_block[position[t]])
 
     config_worker = SimpleNamespace(**init_dict['config_dict'])
     config_worker.device      = dev
@@ -193,7 +197,7 @@ def _worker_boot(init_dict):
     # latents z of TD-DIP, is identical on every rank.
     if hasattr(config_worker, 'seed'):
         torch.manual_seed(config_worker.seed)
-    algo = _instantiate_algo(algo_cls, A_worker, y_tensor, config_worker)
+    algo = _instantiate_algo(algo_cls, A_worker, y_worker, config_worker)
 
     # Start from main's θ, φ and h. Afterwards every rank advances them in step.
     algo.set_time_invariant_params_flat(torch.from_numpy(inv_np).to(dev))
@@ -228,7 +232,7 @@ def _worker_boot(init_dict):
     return algo, dev, has_inv, use_nccl
 
 
-def _instantiate_algo(algo_cls, A_worker, y_tensor, config_worker):
+def _instantiate_algo(algo_cls, A_worker, y_worker, config_worker):
     """Instantiate algo_cls, passing a model module when its __init__ takes one."""
     if 'model' in inspect.signature(algo_cls.__init__).parameters:
         model_name = getattr(config_worker, 'model', None)
@@ -240,8 +244,8 @@ def _instantiate_algo(algo_cls, A_worker, y_tensor, config_worker):
         model_mod = importlib.import_module(
             f"tsd_algorithms.models.{model_name.lower()}"
         )
-        return algo_cls(A_worker, y_tensor, model_mod, config_worker)
-    return algo_cls(A_worker, y_tensor, config_worker)
+        return algo_cls(A_worker, y_worker, model_mod, config_worker)
+    return algo_cls(A_worker, y_worker, config_worker)
 
 
 def _variant_grads(optimizer, frames):
@@ -342,14 +346,11 @@ class MultiGPUEngine:
         inv_np, inv_numel = _flat(self.get_time_invariant_params_flat)
         var_np, var_numel = _flat(self.get_time_variant_params_flat)
         h_np,   h_numel   = _flat(self.get_hidden_state_flat)
-        y_np              = self._y_as_numpy()
-        y_shape           = tuple(y_np.shape)
 
         self._shm_blocks = []
         inv_name = self._publish_shm(inv_np, inv_numel)
         var_name = self._publish_shm(var_np, var_numel)
         h_name   = self._publish_shm(h_np,   h_numel)
-        y_name   = self._publish_shm(y_np.ravel(), y_np.size)
         # Unlink even if close() is never called and __del__ never fires.
         weakref.finalize(self, _unlink_shm, self._shm_blocks)
 
@@ -378,14 +379,16 @@ class MultiGPUEngine:
         # Workers cover devices[1:], the main process runs the block of devices[0].
         self._workers = []
         for w in range(1, n_gpus):
+            y_np = self._y_block(self._frame_lists[w])
             init_dict = {
                 'device_id':       devices[w],
                 'active_set_size': self.B,          # the global B, which normalizes the gradients
                 'A_init_args':     A_kwargs,
                 'A_cls_module':    type(self._A).__module__,
                 'A_cls_name':      type(self._A).__name__,
-                'y_shm_name':      y_name,
-                'y_shape':         y_shape,
+                'y_shm_name':      self._publish_shm(y_np.ravel(), y_np.size),
+                'y_shape':         y_np.shape,
+                'y_frames':        list(self._frame_lists[w]),
                 'inv_shm_name':    inv_name,
                 'inv_numel':       inv_numel,
                 'var_shm_name':    var_name,
@@ -434,15 +437,14 @@ class MultiGPUEngine:
             np.ndarray((numel,), dtype=np.float32, buffer=shm.buf)[:] = values
         return shm.name
 
-    def _y_as_numpy(self):
-        """The measurements as a contiguous float32 array for the workers'
-        shared memory block.
-
-        Workers read the whole y once at startup, so a streamed y is
-        materialized here. The single GPU path keeps it lazy.
-        """
-        y = self._y.materialize(device="cpu") if is_dynamic_data(self._y) else self._y
-        return np.array(torch.as_tensor(y).cpu(), dtype=np.float32)
+    def _y_block(self, frames):
+        """The measurements of the given frames, stacked as a contiguous float32
+        array for one worker's shared memory block. A streamed y is read only
+        for these frames."""
+        if not frames:
+            return np.zeros(0, dtype=np.float32)
+        return np.stack([np.asarray(torch.as_tensor(self._y[t]).cpu(), dtype=np.float32)
+                         for t in frames])
 
     def _build_config_dict(self):
         """Copy self._config into a picklable dict for the workers."""
