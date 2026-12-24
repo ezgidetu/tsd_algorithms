@@ -1,20 +1,31 @@
-from types import SimpleNamespace
+"""SAMCIRT, simultaneous affine motion compensated image reconstruction.
+
+The constructor declares the state, the time invariant θ and the per
+frame φ_t, and gives them to an optimizer. prior_map generates frame t from the
+state, and downstream_grads routes the image space gradient
+A_tᵀ(A_t x_t - y_t), which the backbone computes, back to the state. Active
+sets, multiple GPUs, regularizers, rebinning and checkpoints come from the
+backbone.
+
+The motion model M_t(p_t) is not part of the method. The user passes it as
+motion, or as config.motion, any object with these four members
+
+    n_params                        number of motion parameters per frame
+    forward(x_0, p_t)               x_t = M_t(p_t) x_0
+    adjoint(grad, p_t)              M_t(p_t)ᵀ grad, the gradient for x_0
+    param_grad(grad, x_0, p_t, x_t) the gradient for p_t, one entry per parameter
+
+examples/motion_grid.py has a translation on the voxel grid and
+examples/motion_imwip.py a warp of the ImWIP library, both usable unchanged.
+"""
 
 import torch
-import torch.nn.functional as F
-import yaml
 
-from tsd_algorithms.algo import TSDAlgorithm
+from tsd_algorithms.algo import TSDAlgorithm, load_config
 from tsd_algorithms.optim import GDOptimizer
 
 
-def load_config(path):
-    with open(path) as f:
-        cfg = yaml.safe_load(f)
-    return SimpleNamespace(**cfg)
-
-
-def mirt(A, y, config_path=None, config=None, x_gt=None, solver=None):
+def mirt(A, y, config_path=None, config=None, x_gt=None, solver=None, motion=None):
     if config is None:
         config = load_config(config_path)
 
@@ -23,6 +34,9 @@ def mirt(A, y, config_path=None, config=None, x_gt=None, solver=None):
         config.device = y.device if isinstance(y, torch.Tensor) and y.is_cuda else torch.device(
             "cuda" if torch.cuda.is_available() else "cpu"
         )
+
+    if motion is not None:
+        config.motion = motion
 
     new_solver = solver is None
     if new_solver:
@@ -37,142 +51,41 @@ def mirt(A, y, config_path=None, config=None, x_gt=None, solver=None):
     return (recon, metrics, solver) if new_solver else (recon, metrics)
 
 
-# ---------------------------------------------------------------------------
-# Translation motion operator
-# ---------------------------------------------------------------------------
-# Bundles the three operations the backbone needs from any motion model:
-#   forward(x, p_t)        — apply warp:             x_t = M_t(p_t) x_0
-#   adjoint(grad, p_t)     — adjoint warp:            M_t(p_t)^T grad
-#   param_grad(grad, x_t)  — gradient w.r.t. p_t:    dM_t/dp_t · x_0 dotted with grad
-#
-# All three are analytic (no autograd through grid_sample), saving ~1.41 GB
-# of grid storage versus letting PyTorch track the backward.
-
-def _norm_shift(shift_voxels, size):
-    return 2.0 * shift_voxels / max(size - 1, 1)
-
-
-_GRID_CACHE = {}
-
-
-def _make_grid(params_t, vol_shape, device, dtype):
-    if len(vol_shape) == 3:
-        D, H, W = vol_shape
-        tz, ty, tx = params_t.float()
-        key = (str(device), vol_shape, dtype)
-        if key not in _GRID_CACHE:
-            _GRID_CACHE[key] = torch.empty(1, D, H, W, 3, device=device, dtype=dtype)
-        grid = _GRID_CACHE[key]
-        grid[0, :, :, :, 0] = (torch.linspace(-1, 1, W, device=device, dtype=dtype) + _norm_shift(tx, W)).view(1, 1, W)
-        grid[0, :, :, :, 1] = (torch.linspace(-1, 1, H, device=device, dtype=dtype) + _norm_shift(ty, H)).view(1, H, 1)
-        grid[0, :, :, :, 2] = (torch.linspace(-1, 1, D, device=device, dtype=dtype) + _norm_shift(tz, D)).view(D, 1, 1)
-        return grid
-
-    H, W = vol_shape
-    ty, tx = params_t.float()
-    shift = torch.stack([_norm_shift(tx, W), _norm_shift(ty, H)])
-    theta = torch.cat([torch.eye(2, device=device, dtype=dtype), shift.view(2, 1)], dim=1)
-    return F.affine_grid(theta.unsqueeze(0), (1, 1, H, W), align_corners=True)
-
-
-def _apply_grid_sample(x, params_t, vol_shape):
-    grid = _make_grid(params_t, vol_shape, x.device, x.dtype)
-    return F.grid_sample(
-        x.view(1, 1, *vol_shape), grid,
-        mode="bilinear", padding_mode="zeros", align_corners=True,
-    ).squeeze()
-
-
-def _spatial_diff(x_t, dim):
-    ndim = x_t.dim()
-    pad = [0] * (2 * ndim)
-    idx = 2 * (ndim - 1 - dim)
-    pad[idx] = pad[idx + 1] = 1
-    x_pad = F.pad(x_t, pad)
-    return (torch.narrow(x_pad, dim, 2, x_t.size(dim)) - torch.narrow(x_pad, dim, 0, x_t.size(dim))) / 2.0
-
-
-class TranslationMotionOperator:
-    """Pure-translation warp over a regular grid, with analytic adjoint and parameter gradient.
-
-    Implements the interface expected by MIRTAlgorithm — and by any MIRT variant
-    that substitutes a different differentiable motion model (e.g. ImWIP, B-splines):
-
-        forward(x, p_t)        ->  x_t      = M_t(p_t) x_0
-        adjoint(grad, p_t)     ->  grad_x0  = M_t(p_t)^T grad
-        param_grad(grad, x_t)  ->  grad_p_t   (shape: n_params,)
-    """
-
-    def __init__(self, vol_shape):
-        if len(vol_shape) not in (2, 3):
-            raise ValueError(f"vol_shape must be 2-D or 3-D, got {vol_shape}")
-        self.vol_shape = vol_shape
-
-    def forward(self, x, params_t):
-        return _apply_grid_sample(x, params_t, self.vol_shape)
-
-    def adjoint(self, grad, params_t):
-        # Translation adjoint = reverse translation.
-        return _apply_grid_sample(grad, -params_t, self.vol_shape)
-
-    def param_grad(self, grad, x_t):
-        # d/dp_i [grid_sample(x, grid(p))] · v  =  sum_pos v[pos] * (dx/d_i at warped pos)
-        return torch.stack([
-            (grad * _spatial_diff(x_t, i)).sum()
-            for i in range(len(self.vol_shape))
-        ])
-
-
-# ---------------------------------------------------------------------------
-# Algorithm
-# ---------------------------------------------------------------------------
-
 class MIRTAlgorithm(TSDAlgorithm):
+    """SAMCIRT. Frame t is x_t = M_t(p_t) x_0, the reference volume x_0 warped
+    by the motion parameters p_t. x_0 is the time invariant parameter θ and p_t
+    the per frame parameter φ_t, both updated by gradient descent. There is no
+    hidden state."""
+
     def __init__(self, A, y, config):
-        self.config = config
         self.device = torch.device(config.device)
         self.vol_shape = tuple(A.domain_shape[1:])
+        # Read from config, which the multi GPU workers receive, so they use the same model.
+        self._motion_op = config.motion
 
+        # θ is the reference volume x_0 and φ_t the motion parameters p_t of frame t.
         self.x = torch.zeros(self.vol_shape, dtype=torch.float32, device=self.device)
-        self._motion_op = TranslationMotionOperator(self.vol_shape)
-
-        # p_t lives only in the optimizer's per-frame slot, phi_t of the backbone.
+        p = [[torch.zeros(self._motion_op.n_params, dtype=torch.float32, device=self.device)]
+             for _ in range(A.num_bins)]
         optimizer = GDOptimizer(
             time_invariant_params=[self.x],
-            time_variant_params=[[torch.zeros(len(self.vol_shape), dtype=torch.float32,
-                                              device=self.device)] for _ in range(A.num_bins)],
+            time_variant_params=p,
             learning_rate_inv=getattr(config, "lr_inv", 1e-5),
             learning_rate_var=getattr(config, "lr_var", 5e-5),
         )
-
-        super().__init__(
-            A, y, optimizer=optimizer, config=config,
-            image_space_regularizer=[p for p in (getattr(config, "spatial_regularizer", None),
-                                           getattr(config, "temporal_regularizer", None))
-                               if p is not None],
-            variant_regularizer=getattr(config, "variant_regularizer", None),
-            invariant_regularizer=getattr(config, "invariant_regularizer", None),
-        )
-
-    # ---------- backbone overrides ----------
+        super().__init__(A, y, optimizer=optimizer, config=config)
 
     def prior_map(self, t, state=None, requires_grad=False):
-        del state, requires_grad
-        dev = self._A.device_for(t)
-        x = self._optimizer.time_invariant_params[0].to(dev)
-        motion_t = self._optimizer.time_variant_params[t][0].to(dev)
+        p_t = self._optimizer.time_variant_params[t][0]
+        dev = self.device_for(t)
         with torch.no_grad():
-            return self._motion_op.forward(x, motion_t), None
+            return self._motion_op.forward(self.x.to(dev), p_t.to(dev)), None
 
     def downstream_grads(self, x_t, grad_x_t, t):
-        dev = grad_x_t.device
         p_t = self._optimizer.time_variant_params[t][0]
-        motion_t = p_t.to(dev)
         with torch.no_grad():
-            grad_x0 = self._motion_op.adjoint(grad_x_t, motion_t)
-            grad_p  = self._motion_op.param_grad(grad_x_t, x_t).to(p_t.device)
-            if self.variant_regularizer is not None:
-                grad_p = grad_p + self.variant_regularizer.grad_phi_t(p_t, t, self)
+            grad_x0 = self._motion_op.adjoint(grad_x_t, p_t.to(grad_x_t.device))
+            grad_p = self._motion_op.param_grad(grad_x_t, self.x, p_t, x_t).to(p_t.device)
         self._optimizer.accumulate_grad(t, grads_invariant=[grad_x0], grads_variant=[grad_p])
 
     def get_opt_vars(self):

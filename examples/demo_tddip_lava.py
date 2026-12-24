@@ -76,7 +76,7 @@ def run(path, b, n_iter, devices, target_time, out_dir):
     config.frame_sampling = "shuffled"
     config.device = torch.device(f"cuda:{devices[0]}")
 
-    (x, _), solver = tddip(A, y, config=config)
+    x, _, solver = tddip(A, y, config=config)
     solver.close()   # stop the workers, so the next bin size starts its own
 
     d = out_dir / f"bin{b:03d}"

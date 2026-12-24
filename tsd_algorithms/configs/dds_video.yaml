@@ -1,13 +1,13 @@
-# DDS with a video diffusion prior — global Ψ over the active frame set
+# DDS with a video diffusion prior, a windowed prior map that scores one clip at a time
 # (Shepp-Logan breathing phantom, 256px, cosine diffusion schedule)
-# Framework fields not shown here use their documented default — see README.md
+# Framework fields not shown here use their documented default, see README.md
 
 seed: 123
 gpu_num: 0
 save_period: 5
 istest: false
 
-# (torch.jit.trace/script + torch.jit.save — see helper_scripts/convert_to_torchscript.py
+# (torch.jit.trace/script + torch.jit.save, see helper_scripts/convert_to_torchscript.py
 # for a state_dict -> TorchScript converter). DDSVideoAlgorithm._load_model just
 # does torch.jit.load, so no model source is needed here, only the bundle:
 model:
@@ -24,7 +24,7 @@ sampling:
   cg_iter: 5                  # proximal CG iterations
   y_scale: 1.0                # divide y so reconstruction lies in [0, 1]
 
-# Clip length of the video model. Ψ is a windowed map whose chunk is one clip,
+# Clip length of the video model. The prior map is a windowed map whose chunk is one clip,
 # so a movie longer than the clip is swept in clip-sized chunks and a movie no
 # longer than it is the single-chunk case. Chunks are not coupled to each
 # other. With several devices they are assigned in whole chunks, one or more

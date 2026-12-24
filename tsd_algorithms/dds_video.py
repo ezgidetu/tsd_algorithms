@@ -50,26 +50,9 @@ from types import SimpleNamespace
 
 import numpy as np
 import torch
-import yaml
 
-from tsd_algorithms.algo import TSDAlgorithm
+from tsd_algorithms.algo import TSDAlgorithm, dict_to_namespace, load_config
 from tsd_algorithms.optim import CGOptimizer
-
-
-def dict_to_namespace(d):
-    """Recursively convert nested dicts/lists into SimpleNamespace."""
-    if isinstance(d, dict):
-        return SimpleNamespace(**{k: dict_to_namespace(v) for k, v in d.items()})
-    if isinstance(d, list):
-        return [dict_to_namespace(v) for v in d]
-    return d
-
-
-def load_config(path):
-    # YAML is UTF-8 by spec, and the configs carry non-ASCII in their comments,
-    # so do not let the locale pick the codec.
-    with open(path, encoding="utf-8") as f:
-        return dict_to_namespace(yaml.safe_load(f))
 
 
 def _beta_schedule(diffusion_cfg):
@@ -111,8 +94,8 @@ def dds_video(A, y, config_path=None, config=None, x_gt=None, solver=None):
 
     if not getattr(config, "istest", False):
         # Every frame takes num_sampling_steps reverse steps, |B| frames per iteration.
-        recon, _ = solver.run(solver.num_sampling_steps * -(-solver.T // solver.B))
-        return (recon, solver) if new_solver else recon
+        recon, opt_vars = solver.run(solver.num_sampling_steps * -(-solver.T // solver.B))
+        return (recon, opt_vars, solver) if new_solver else (recon, opt_vars)
 
     recon, metrics = solver.evaluate(x_gt)
     return (recon, metrics, solver) if new_solver else (recon, metrics)

@@ -1,5 +1,5 @@
-# DDS — 2D slice-by-slice prior, cosine diffusion schedule (Shepp-Logan 512px)
-# Framework fields not shown here use their documented default — see README.md
+# DDS, 2D slice-by-slice prior, cosine diffusion schedule (Shepp-Logan 512px)
+# Framework fields not shown here use their documented default, see README.md
 
 seed: 123                 # controls initial x_T and DDIM noise; M=1 is identical for shared_noise true/false
 gpu_num: 0
@@ -15,7 +15,7 @@ model:
   in_channels: 1
   out_channels: 2
   image_size: 512
-  channel_mult: ""            # "" → image_size=512 default: (0.5,1,1,2,2,4,4)
+  channel_mult: ""            # "" -> image_size=512 default: (0.5,1,1,2,2,4,4)
   num_channels: 128
   num_heads: 2
   num_res_blocks: 2

@@ -1,17 +1,9 @@
 import importlib
-from types import SimpleNamespace
 
 import torch
-import yaml
 
-from tsd_algorithms.algo import TSDAlgorithm
+from tsd_algorithms.algo import TSDAlgorithm, load_config
 from tsd_algorithms.optim import AdamOptimizer
-
-
-def load_config(path):
-    with open(path) as f:
-        cfg = yaml.safe_load(f)
-    return SimpleNamespace(**cfg)
 
 
 def tddip(A, y, config_path=None, config=None, x_gt=None, solver=None):
@@ -31,8 +23,8 @@ def tddip(A, y, config_path=None, config=None, x_gt=None, solver=None):
         solver = TDDIPAlgorithm(A, y, model, config)
 
     if not getattr(config, "istest", False):
-        recon = solver.run(config.n_iter)
-        return (recon, solver) if new_solver else recon
+        recon, opt_vars = solver.run(config.n_iter)
+        return (recon, opt_vars, solver) if new_solver else (recon, opt_vars)
 
     recon, metrics = solver.evaluate(x_gt)
     return (recon, metrics, solver) if new_solver else (recon, metrics)
@@ -74,14 +66,7 @@ class TDDIPAlgorithm(TSDAlgorithm):
         net_params = list(self.mapping_net.parameters()) + list(self.image_net.parameters())
         optimizer = AdamOptimizer(net_params, torch.optim.Adam(net_params, lr=config.lr))
 
-        super().__init__(
-            A, y, optimizer=optimizer, config=config,
-            image_space_regularizer=[p for p in (getattr(config, "spatial_regularizer", None),
-                                           getattr(config, "temporal_regularizer", None))
-                               if p is not None],
-            variant_regularizer=getattr(config, "variant_regularizer", None),
-            invariant_regularizer=getattr(config, "invariant_regularizer", None),
-        )
+        super().__init__(A, y, optimizer=optimizer, config=config)
 
     def prior_map(self, t, state=None, requires_grad=False):
         S = self.config.style_size

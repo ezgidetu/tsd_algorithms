@@ -29,8 +29,8 @@ setup(
         "scikit-image",   # psnr/ssim in tsd_algorithms.metrics
     ],
     extras_require={
-        # Optional warping backend for mirt_imwip; every other algorithm and the
-        # package import itself work without it.
+        # Only for the ImWIP motion model of SAMCIRT in examples/motion_imwip.py,
+        # the package itself does not use it.
         "imwip": ["imwip"],
         # tsd_algorithms.viz exports reconstructions for interactive inspection.
         "viz": ["matplotlib", "zarr<3", "dask", "napari"],

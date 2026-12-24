@@ -1,25 +1,16 @@
-"""Evaluation metrics for dynamic reconstructions and optimized parameters.
+"""Metrics for dynamic reconstructions and their optimized parameters.
 
-Two entry points, both returning plain dicts of floats / per-frame lists
-(JSON- and CSV-friendly):
-
-  dynamic_metrics    — image-space quality of the reconstructed sequence
-                       (per-frame PSNR / RMSE / SSIM + means).  Matches the
-                       metric_fn signature used by solver.evaluate(), so it
-                       drops straight into a config:
-
-                           cfg.metric_fn = dynamic_metrics
-                           recon, m = solver.evaluate(x_gt, metric_fn=dynamic_metrics)
-
-  parameter_metrics  — error of the final optimized parameters against
-                       ground truth: per-frame φ_t (e.g. motion parameters)
-                       and/or the shared θ (e.g. reference volume).
-
-PSNR uses one data range for the whole sequence (gt max − min) so frames are
-comparable; SSIM (soft dependency: scikit-image) uses the same range.
+dynamic_metrics compares a reconstructed sequence with the ground truth frame
+by frame and returns the RMSE, PSNR and SSIM of every frame and their means.
+It is the default metric_fn of solver.evaluate(). PSNR and SSIM use one data
+range for the whole sequence, the ground truth max minus min, so that frames
+are comparable. parameter_metrics compares the optimized parameters, the per
+frame φ_t and the shared θ, with their ground truth. Both return plain dicts of
+floats and lists.
 """
 
 import numpy as np
+from skimage.metrics import structural_similarity
 
 
 def _to_numpy(x):
@@ -28,29 +19,33 @@ def _to_numpy(x):
     return np.asarray(x)
 
 
-def rmse(x, ref):
-    x, ref = _to_numpy(x).astype(np.float64), _to_numpy(ref).astype(np.float64)
-    return float(np.sqrt(np.mean((x - ref) ** 2)))
+def _data_range(ref):
+    ref = _to_numpy(ref)
+    return float(ref.max() - ref.min())
 
 
-def psnr(x, ref, data_range=None):
-    if data_range is None:
-        ref_np = _to_numpy(ref)
-        data_range = float(ref_np.max() - ref_np.min())
-    err = rmse(x, ref)
+def _psnr_from_rmse(err, data_range):
     if err == 0.0:
         return float("inf")
     return float(20.0 * np.log10(data_range / err))
 
 
+def rmse(x, ref):
+    x = _to_numpy(x).astype(np.float64, copy=False)
+    ref = _to_numpy(ref).astype(np.float64, copy=False)
+    return float(np.sqrt(np.mean((x - ref) ** 2)))
+
+
+def psnr(x, ref, data_range=None):
+    if data_range is None:
+        data_range = _data_range(ref)
+    return _psnr_from_rmse(rmse(x, ref), data_range)
+
+
 def ssim(x, ref, data_range=None):
-    try:
-        from skimage.metrics import structural_similarity
-    except ImportError:
-        raise ImportError("ssim needs scikit-image: pip install scikit-image")
     x, ref = _to_numpy(x), _to_numpy(ref)
     if data_range is None:
-        data_range = float(ref.max() - ref.min())
+        data_range = _data_range(ref)
     return float(structural_similarity(ref, x, data_range=data_range))
 
 
@@ -63,39 +58,27 @@ def _gt_data_range(x_gt, T):
 
 
 def dynamic_metrics(recon, x_gt, T=None, algo=None, data_range=None):
-    """Per-frame PSNR / RMSE / SSIM of the sequence + their means.
+    """Per frame RMSE, PSNR and SSIM of recon against x_gt, and their means.
 
-    recon, x_gt: anything indexable per frame — stacked (T, *vol)
-    tensors/arrays or lazy DynamicData.  SSIM is skipped (with a None entry)
-    when scikit-image is not installed.
+    recon and x_gt are indexable per frame, stacked (T, *vol) tensors or
+    arrays, or DynamicData. evaluate() also passes the solver as algo, so that
+    a custom metric_fn can use it. This one does not.
     """
-    del algo
     T = int(T) if T is not None else len(x_gt)
     if data_range is None:
         data_range = _gt_data_range(x_gt, T)
 
-    try:
-        from skimage.metrics import structural_similarity
-    except ImportError:
-        structural_similarity = None
-
-    out = {"data_range": float(data_range),
-           "rmse": [], "psnr": [],
-           "ssim": [] if structural_similarity is not None else None}
+    out = {"data_range": float(data_range), "rmse": [], "psnr": [], "ssim": []}
     for t in range(T):
         g = _to_numpy(x_gt[t]).astype(np.float64)
         r = _to_numpy(recon[t]).astype(np.float64)
-        e = float(np.sqrt(np.mean((r - g) ** 2)))
-        out["rmse"].append(e)
-        out["psnr"].append(float("inf") if e == 0.0
-                           else float(20.0 * np.log10(data_range / e)))
-        if structural_similarity is not None:
-            out["ssim"].append(float(structural_similarity(
-                g, r, data_range=data_range)))
+        err = rmse(r, g)
+        out["rmse"].append(err)
+        out["psnr"].append(_psnr_from_rmse(err, data_range))
+        out["ssim"].append(ssim(r, g, data_range))
 
     for key in ("rmse", "psnr", "ssim"):
-        if out[key] is not None:
-            out[f"{key}_mean"] = float(np.mean(out[key]))
+        out[f"{key}_mean"] = float(np.mean(out[key]))
     return out
 
 

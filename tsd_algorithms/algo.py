@@ -1,7 +1,9 @@
 import os
+from types import SimpleNamespace
 
 import numpy as np
 import torch
+import yaml
 
 from tomosipo_dynamic.DynamicData import dynamic_data, is_dynamic_data
 from tsd_algorithms.parallel import MultiGPUEngine
@@ -14,6 +16,20 @@ from tsd_algorithms.optim import TSDOptimizer, AdamOptimizer, StepContext
 # Temporal scopes are ordered: a map with 'global' scope is "more coupled"
 # than a 'windowed' one, which is more coupled than 'framewise'.
 TEMPORAL_SCOPE = {'framewise': 0, 'windowed': 1, 'global': 2}
+
+def dict_to_namespace(d):
+    """Recursively convert nested dicts and lists into SimpleNamespace."""
+    if isinstance(d, dict):
+        return SimpleNamespace(**{k: dict_to_namespace(v) for k, v in d.items()})
+    if isinstance(d, list):
+        return [dict_to_namespace(v) for v in d]
+    return d
+
+def load_config(path):
+    """Read a YAML config into a SimpleNamespace, nested sections included."""
+    # YAML is UTF-8 by spec, so do not let the locale pick the codec.
+    with open(path, encoding="utf-8") as f:
+        return dict_to_namespace(yaml.safe_load(f))
 
 def _widest_temporal_scope(*scopes):
     return max(scopes, key=lambda scope: TEMPORAL_SCOPE[scope])
@@ -105,10 +121,18 @@ class TSDAlgorithm(MultiGPUEngine):
         self.is_theta_trainable = len(optimizer.time_invariant_params) > 0
         self.loss_history = []
 
-        # R_X may be one term or a list of terms, each with its own temporal_scope.
+        # Regularizers not passed as arguments are read from the config.
         if image_space_regularizer is None:
-            image_space_regularizer = []
-        elif not isinstance(image_space_regularizer, (list, tuple)):
+            image_space_regularizer = [p for p in (getattr(config, "spatial_regularizer", None),
+                                                   getattr(config, "temporal_regularizer", None))
+                                       if p is not None]
+        if variant_regularizer is None:
+            variant_regularizer = getattr(config, "variant_regularizer", None)
+        if invariant_regularizer is None:
+            invariant_regularizer = getattr(config, "invariant_regularizer", None)
+
+        # R_X may be one term or a list of terms, each with its own temporal_scope.
+        if not isinstance(image_space_regularizer, (list, tuple)):
             image_space_regularizer = [image_space_regularizer]
         self.image_space_regularizers = list(image_space_regularizer)
         self.variant_regularizer = variant_regularizer
@@ -183,6 +207,7 @@ class TSDAlgorithm(MultiGPUEngine):
         del aux_t, state
         residual_t, grad_x_t = self.upstream_grads(x_t, t)
         self.downstream_grads(x_t, grad_x_t, t)
+        self._apply_variant_regularizer(t)
         return {"loss": self.data_loss(residual_t)}
 
     def upstream_grads(self, x_t, t):
@@ -219,13 +244,7 @@ class TSDAlgorithm(MultiGPUEngine):
         return 2.0 / self.B
 
     def downstream_grads(self, x_t, grad_x_t, t):
-        grads_variant = [grad_x_t]
-        if self.variant_regularizer is not None:
-            p_t = self._optimizer.time_variant_params[t]
-            if p_t:
-                g_phi = self.variant_regularizer.grad_phi_t(p_t[0], t, self)
-                grads_variant = [grad_x_t + g_phi]
-        self._optimizer.accumulate_grad(t, grads_invariant=[], grads_variant=grads_variant)
+        self._optimizer.accumulate_grad(t, grads_invariant=[], grads_variant=[grad_x_t])
 
     def data_loss(self, residual_t):
         """TODO: Mean squared residual of one frame, ‖A_t x_t - y_t‖²/M_t, where M_t is
@@ -503,6 +522,15 @@ class TSDAlgorithm(MultiGPUEngine):
         if frame_result is None:
             return 0.0
         return float(frame_result)
+
+    def _apply_variant_regularizer(self, t):
+        """Add the gradient of R_Φ for frame t to the optimizer."""
+        if self.variant_regularizer is None:
+            return
+        p_t = self._optimizer.time_variant_params[t]
+        if p_t:
+            g_phi = self.variant_regularizer.grad_phi_t(p_t[0], t, self)
+            self._optimizer.accumulate_grad(t, grads_invariant=[], grads_variant=[g_phi])
 
     def _apply_invariant_regularizer(self):
         """Add the gradient of R_θ to the optimizer."""

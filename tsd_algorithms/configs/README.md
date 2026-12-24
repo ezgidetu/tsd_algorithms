@@ -1,7 +1,7 @@
 # Config files
 
 Every config here has two parts. A small set of fields the shared framework
-(`TSDAlgorithm`/`MultiGPUMixin` and the `mirt()`/`tddip()`/`dds()`/`dds_video()`
+(`TSDAlgorithm`/`MultiGPUEngine` and the `mirt()`/`tddip()`/`dds_video()`
 entry points) understands on its own, listed below, and whatever else the
 specific algorithm needs (model architecture, learning rates, diffusion
 schedule, ...), which is entirely up to that algorithm and not enumerated
@@ -25,7 +25,7 @@ explicitly only when you want a non-default value.
 | `temporal_chunk_size` | `2` | frames processed per chunk for a windowed map |
 | `partition_size` | none (no partitioning) | splits the sequence into contiguous partitions solved one after the other, for a method whose maps cannot be chunked, such as a global Ψ that takes only a limited number of frames. Only valid for a method with no trainable time-invariant parameter |
 | `save_period` | `20` | steps between `log_status` prints |
-| `gpu_num` | `0` | only read by `dds()`/`dds_video()` to build a `"cuda:{gpu_num}"` device string when `device` is not already set; `mirt()`/`tddip()` do not use it |
+| `gpu_num` | `0` | only read by `dds_video()` to build a `"cuda:{gpu_num}"` device string when `device` is not already set; `mirt()`/`tddip()` do not use it |
 
 ## Algorithm-specific fields
 

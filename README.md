@@ -18,6 +18,7 @@ Current algorithms:
 import numpy as np
 import tomosipo_dynamic as tsd
 from tsd_algorithms import mirt
+from motion_grid import TranslationMotionOperator   # examples/motion_grid.py
 
 # 720 views binned into 16 frames of a 256^3 volume
 sg = tsd.scan(num_views=720, angular_increment=2 * np.pi / 720,
@@ -27,10 +28,13 @@ tsvg = tsd.time_stacked_volume(num_bins=sg.num_bins, shape=(256, 256, 256))
 A = tsd.dynamicoperator(tsvg, sg, devices=[0])
 
 # y holds the measured projections, one frame per time bin
-recon, opt_vars, solver = mirt(A, y, config_path="config.yaml")
+recon, opt_vars, solver = mirt(A, y, config_path="config.yaml",
+                               motion=TranslationMotionOperator((256, 256, 256)))
 ```
 
-Every algorithm shares the same entry point, so `tddip` and `dds` are called the same way. Example configs live in [configs/](configs/).
+SAMCIRT also needs a motion model, which is user code. [examples/motion_grid.py](examples/motion_grid.py) translates on the voxel grid and [examples/motion_imwip.py](examples/motion_imwip.py) plugs in the ImWIP warping library.
+
+Every algorithm shares the same entry point, so `tddip` and `dds_video` are called the same way. Example configs live in [tsd_algorithms/configs/](tsd_algorithms/configs/).
 
 Building the operator with `devices=[0, 1, 2, 3]` spreads the reconstruction across those GPUs, with no change to the algorithm.
 

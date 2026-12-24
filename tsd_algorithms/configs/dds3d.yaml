@@ -1,5 +1,5 @@
-# DDS — 3D volumetric prior, cosine diffusion schedule (lava 120px)
-# Framework fields not shown here use their documented default — see README.md
+# DDS, 3D volumetric prior, cosine diffusion schedule (lava 120px)
+# Framework fields not shown here use their documented default, see README.md
 
 seed: 0
 gpu_num: 0
