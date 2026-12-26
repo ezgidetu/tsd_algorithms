@@ -12,6 +12,22 @@ Current algorithms:
 - **TD-DIP** — Time-Dependent Deep Image Prior. Yoo, Jaejun, et al. "Time-dependent deep image prior for dynamic MRI." IEEE Transactions on Medical Imaging 40.12 (2021): 3337-3348.
 - **DDS** — Decomposed Diffusion Sampler. Chung, Hyungjin, et al. "Decomposed diffusion sampler for accelerating large-scale inverse problems." ICLR (2024).
 
+## Citing
+
+If you use `tomosipo_dynamic` and `tsd_algorithms` in scientific publications, we would appreciate citations of our paper using the following BibTeX entry:
+
+``` bibtex
+@Misc{demircan-tureyen-2026-tomosipodynamic,
+  author          = {Demircan-Tureyen, Ezgi and Wang, Xinyuan and Lucka, Felix},
+  title           = {{TomosipoDynamic}: A native and unifying algorithm development
+                  framework for realistic dynamic {CT} reconstruction},
+  year            = 2026,
+  eprint          = {2612.13229},
+  archivePrefix   = {arXiv},
+  url             = {https://arxiv.org/abs/2612.13229},
+}
+```
+
 ## Usage
 
 ```python
