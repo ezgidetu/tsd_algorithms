@@ -187,7 +187,6 @@ def _worker_boot(init_dict):
 
     config_worker = SimpleNamespace(**init_dict['config_dict'])
     config_worker.device      = dev
-    config_worker.gpu_num     = device_id   # read by dds_video
     config_worker.active_set_size = init_dict['active_set_size']   # the global B, not this rank's shard
 
     algo_cls = getattr(importlib.import_module(init_dict['algo_cls_module']),

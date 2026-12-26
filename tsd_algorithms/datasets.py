@@ -31,3 +31,36 @@ def walnut(path):
     walnut collection, path being its folder such as Walnut1.
     """
     return tifffile.imread(sorted(Path(path).glob("Reconstructions/full_AGD_50_*.tiff")))
+
+
+def walnut_motion(path):
+    """Load the moving walnut, one walnut volume translated rigidly over T frames.
+
+    Returns the frames as a DynamicData over their time stacked volume
+    geometry, read from the file one frame at a time when used, the static
+    walnut, and the translation of every frame in voxels, shape (T, 3),
+    ordered (z, y, x).
+    """
+    with h5py.File(path, "r") as f:
+        T, *shape = f["movie"].shape
+        reference = f["reference"][()]
+        translations = f["translations"][()]
+
+    def frame(t):
+        with h5py.File(path, "r") as f:
+            return torch.from_numpy(f["movie"][t])
+
+    vg = tsd.time_stacked_volume(num_bins=T, shape=tuple(shape))
+    return tsd.dynamic_data(vg, frame_fn=frame), reference, translations
+
+
+def breathing_phantom(path):
+    """Load the breathing Shepp-Logan phantom, a 2D movie stored as T frames of
+    one voxel thick volumes.
+
+    Returns the frames as a DynamicData over their time stacked volume geometry.
+    """
+    with h5py.File(path, "r") as f:
+        movie = torch.from_numpy(f["movie"][()]).unsqueeze(1)   # (T, 1, H, W)
+    vg = tsd.time_stacked_volume(num_bins=movie.shape[0], shape=tuple(movie.shape[1:]))
+    return tsd.dynamic_data(vg, movie)

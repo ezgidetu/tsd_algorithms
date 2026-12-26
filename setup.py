@@ -15,7 +15,8 @@ setup(
     packages=["tsd_algorithms", "tsd_algorithms.models"],
     package_data={
         # __init__.py reads VERSION at import time, so it must ship.
-        "tsd_algorithms": ["VERSION", "configs/*.yaml", "configs/README.md"],
+        "tsd_algorithms": ["VERSION", "configs/*.yaml", "configs/README.md",
+                           "models/pretrained/video_model_traced.pt"],
     },
     python_requires=">=3.9",
     install_requires=[

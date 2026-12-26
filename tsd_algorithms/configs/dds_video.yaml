@@ -3,13 +3,10 @@
 # Framework fields not shown here use their documented default, see README.md
 
 seed: 123
-gpu_num: 0
 save_period: 5
 istest: false
 
-# (torch.jit.trace/script + torch.jit.save, see helper_scripts/convert_to_torchscript.py
-# for a state_dict -> TorchScript converter). DDSVideoAlgorithm._load_model just
-# does torch.jit.load, so no model source is needed here, only the bundle:
+# The video prior, a TorchScript file, path relative to the repository root
 model:
   ckpt_load_name: "tsd_algorithms/models/pretrained/video_model_traced.pt"
 

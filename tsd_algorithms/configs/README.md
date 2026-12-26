@@ -25,7 +25,6 @@ explicitly only when you want a non-default value.
 | `temporal_chunk_size` | `2` | frames processed per chunk for a windowed map |
 | `partition_size` | none (no partitioning) | splits the sequence into contiguous partitions solved one after the other, for a method whose maps cannot be chunked, such as a global Ψ that takes only a limited number of frames. Only valid for a method with no trainable time-invariant parameter |
 | `save_period` | `20` | steps between `log_status` prints |
-| `gpu_num` | `0` | only read by `dds_video()` to build a `"cuda:{gpu_num}"` device string when `device` is not already set; `mirt()`/`tddip()` do not use it |
 
 ## Algorithm-specific fields
 

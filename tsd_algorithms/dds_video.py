@@ -1,49 +1,20 @@
-"""DDS with a video diffusion prior — self-contained, does not subclass DDSAlgorithm.
+"""DDS with a video diffusion prior.
 
-Frame-wise DDS (dds.py) applies an image diffusion model independently per
-frame, so its T hidden states x_t^(tau_k) only couple through explicit
-heuristics (e.g. reusing one noise draw across frames). Here the prior map
-Psi scores the whole active clip jointly in a single model call — coupling
-already comes from the model's own cross-frame attention (video_diffusion_
-training/model.py's TemporalSelfAttention) — so none of that frame-coupling
-machinery applies. The hidden state h is one genuine (T, C, H, W)
-spatiotemporal tensor, and every DDIM step draws one ordinary per-voxel-
-independent noise sample for it, exactly as a single image model would for
-its (C, H, W) tensor. There is no shared/independent-noise distinction to
-configure.
+Decomposed diffusion sampling with the image prior replaced by a video
+diffusion model, which denoises a whole clip of frames in one call. In every
+iteration the prior map Ψ estimates the clean frames of a clip from their noisy
+diffusion states h_t, the data consistency map Γ refines each estimate with a
+few CG steps on its own frame, and the hidden step H advances each h_t by one
+DDIM step. Only Ψ couples frames, through the model. Γ and H are framewise and
+every frame keeps its own position in the reverse trajectory, so a frame left
+out of an iteration waits. A movie longer than one clip is swept clip by clip,
+with no coupling between clips.
 
-Only Psi (prior_map) is coupled. The data-consistency map Gamma and the
-hidden step H stay framewise: Gamma runs its M-step CG update independently
-per frame, and H advances each active x_t^(tau_k) -> x_t^(tau_{k+1}) by DDIM,
-reading tau_k from that frame's own clock (frame_clock), so frames left out of
-an iteration simply wait. This module implements exactly that split,
-importing only the generic building blocks (TSDAlgorithm, CGOptimizer) that
-mirt.py/tddip.py also import — nothing from dds.py.
-
-A movie longer than the model's clip length needs no extra setting. Psi is
-windowed with the clip length as temporal_chunk_size, so each step processes
-the movie in clip-sized chunks, one in memory at a time, and spreads them over
-the devices. The noise is keyed by (seed, step, frame), so different clips draw
-different noise and are not coupled to each other. Coupling across clips is
-not implemented.
-
-Model contract (see DDSVideoAlgorithm._load_model / ._denoise_video):
-    x_5d = x.unsqueeze(0).permute(0, 2, 1, 3, 4)   # (T,C,H,W) -> (1,C,T,H,W)
-    eps  = model(x_5d, t_batch)                    # t_batch: (1,) long
-    eps: (1, C, T, H, W), or (1, 2*C, T, H, W) if the model predicts a
-    variance alongside eps (only the first C channels are then used).
-
-``config.model.ckpt_load_name`` must point at a **TorchScript** archive
-(``torch.jit.trace``/``torch.jit.script`` + ``torch.jit.save``) implementing
-that contract. ``_load_model`` just does ``torch.jit.load`` — the bundle
-carries its own compiled forward graph, so tsd_algorithms never imports (or
-vendors) the model's Python source. See
-video_diffusion_training/convert_to_torchscript.py for a state_dict ->
-TorchScript converter.
-
-With no ``config.model.ckpt_load_name`` set, this runs with eps≡0 (pure CG
-data consistency, no learned prior) and prints a warning so that fallback is
-never silent.
+The model is a TorchScript file, config.model.ckpt_load_name. It maps a noisy
+clip of shape (1, C, T, H, W) and the diffusion step to the predicted noise eps
+of the same shape, or with 2C channels when it also predicts a variance.
+Without a model eps is zero, which leaves the data consistency steps of the
+same sampler.
 """
 
 from types import SimpleNamespace
@@ -51,7 +22,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
-from tsd_algorithms.algo import TSDAlgorithm, dict_to_namespace, load_config
+from tsd_algorithms.algo import TSDAlgorithm, load_config
 from tsd_algorithms.optim import CGOptimizer
 
 
@@ -72,20 +43,13 @@ def _beta_schedule(diffusion_cfg):
 
 
 def dds_video(A, y, config_path=None, config=None, x_gt=None, solver=None):
-    """Run or resume DDS-with-a-video-prior using the shared TSDAlgorithm backbone.
-
-    ``config`` may be a SimpleNamespace, a (possibly nested) dict, or omitted
-    in favour of ``config_path`` to a YAML file.
-    """
     if config is None:
         config = load_config(config_path)
-    elif isinstance(config, dict):
-        config = dict_to_namespace(config)
 
     torch.manual_seed(config.seed)
     if not hasattr(config, "device"):
-        config.device = torch.device(
-            f"cuda:{getattr(config, 'gpu_num', 0)}" if torch.cuda.is_available() else "cpu"
+        config.device = y.device if isinstance(y, torch.Tensor) and y.is_cuda else torch.device(
+            "cuda" if torch.cuda.is_available() else "cpu"
         )
 
     new_solver = solver is None
@@ -102,19 +66,16 @@ def dds_video(A, y, config_path=None, config=None, x_gt=None, solver=None):
 
 
 class DDSVideoAlgorithm(TSDAlgorithm):
-    # Ψ scores a clip jointly, so it reaches past its own frame but never needs
-    # the whole sequence: that is the windowed scope, with the clip length as the
-    # chunk size, declared exactly as a temporal regularizer declares its own.
-    # A movie no longer than one clip is then the degenerate case of a single
-    # chunk, and a longer one is swept in clip-sized chunks that the engine can
-    # spread over the devices in contiguous blocks.
+    """DDS with a video prior. Frame t is x_t, the clean estimate that Ψ
+    denoises from the noisy diffusion state h_t and Γ refines against the data.
+    There is no time invariant parameter θ, φ_t is the clean estimate x_t, and
+    h_t is the hidden state that H advances by one DDIM step."""
+
+    # Ψ scores whole clips, so it is windowed with the clip length as chunk size.
     prior_map_temporal_scope = 'windowed'
-    temporal_chunk_size      = 32          # clip length of the pretrained model
-    temporal_radius          = 0           # chunks do not overlap
-    # Γ optimizes the clean per-frame parameter directly (Eq. dds), so nothing
-    # backpropagates through Ψ and the coupling stays confined to the prior map.
-    # Without this the conservative default would widen Γ to global as well and
-    # serialize a data-consistency step that is genuinely framewise.
+    temporal_chunk_size      = 32          # clip length of the shipped model
+    temporal_radius          = 0           # clips do not overlap
+    # Γ updates φ_t directly and never differentiates through Ψ, so Γ stays framewise.
     downstream_differentiates_prior_map = False
     checkpoint_attributes = ('frame_clock',)   # each frame's position in the reverse trajectory
 
@@ -132,7 +93,7 @@ class DDSVideoAlgorithm(TSDAlgorithm):
         self.num_sampling_steps = len(self.time_pairs)
 
         self.eta = float(getattr(config.sampling, "eta", 0.0))
-        # Reverse steps taken by each frame.  A frame advances only when it is
+        # Reverse steps taken by each frame. A frame advances only when it is
         # in the active set, so the schedule never needs every frame at once.
         self.frame_clock = np.zeros(A.num_bins, dtype=np.int64)
         # Deterministic noise keyed by (seed, step, frame), so a rank draws only
@@ -142,10 +103,9 @@ class DDSVideoAlgorithm(TSDAlgorithm):
         self._noise_seed = int(getattr(config, "seed", 0))
 
         vol_shape = tuple(A.domain_shape)[1:]
-        # h^(τ_0): one spatiotemporal Gaussian draw.  Drawn on the host so the
-        # values match a single-device run exactly (a CUDA generator would not),
-        # then placed where the frames run, so advancing h_t costs no host round
-        # trip.  A rank only ever touches the frames it owns.
+        # The initial h_t, one Gaussian draw for all frames. Drawn on the host
+        # so that the values match a single device run exactly, which a CUDA
+        # generator would not, then placed where the frames run.
         self.x = torch.randn(A.num_bins, *vol_shape)
         if self.frame_state_residency == 'device':
             self.x = self.x.to(self.device)
@@ -177,8 +137,8 @@ class DDSVideoAlgorithm(TSDAlgorithm):
     def _load_model(self, config):
         ckpt = getattr(config.model, "ckpt_load_name", None) if hasattr(config, "model") else None
         if not ckpt:
-            print("[dds_video] WARNING: no config.model.ckpt_load_name set — "
-                  "running with eps≡0 (no learned prior, CG data-consistency only).")
+            print("[dds_video] No config.model.ckpt_load_name, running with eps = 0, "
+                  "the data consistency steps without a learned prior.")
             return None
         model = torch.jit.load(ckpt, map_location=self.device)
         model.eval()
@@ -186,7 +146,7 @@ class DDSVideoAlgorithm(TSDAlgorithm):
         return model
 
     def _denoise_video(self, x, diffusion_t):
-        """Joint Tweedie proxy for the whole active clip x, shape (T, C, H, W)."""
+        """Clean estimate of the clip x, shape (T, C, H, W), and the predicted noise."""
         alpha_t        = self.alphas_cumprod[diffusion_t].to(x.device)
         sqrt_alpha     = alpha_t.sqrt()
         sqrt_one_minus = (1.0 - alpha_t).sqrt()
@@ -196,23 +156,21 @@ class DDSVideoAlgorithm(TSDAlgorithm):
                 eps = torch.zeros_like(x)
             else:
                 c = x.shape[1]
-                x_5d = x.unsqueeze(0).permute(0, 2, 1, 3, 4)   # (T,C,H,W) -> (1,C,T,H,W)
+                x_5d = x.unsqueeze(0).permute(0, 2, 1, 3, 4)   # (1, C, T, H, W)
                 t_batch = torch.full((1,), diffusion_t, device=x.device, dtype=torch.long)
                 eps_5d = self.model(x_5d, t_batch)
                 if eps_5d.shape[1] == 2 * c:
-                    eps_5d = eps_5d[:, :c]   # learn_sigma: drop predicted-variance channels
-                eps = eps_5d.permute(0, 2, 1, 3, 4).squeeze(0).float()   # -> (T, C, H, W)
+                    eps_5d = eps_5d[:, :c]   # the model also predicts a variance
+                eps = eps_5d.permute(0, 2, 1, 3, 4).squeeze(0).float()   # (T, C, H, W)
             x0 = (((x - sqrt_one_minus * eps) / sqrt_alpha + 1.0)
                   .mul(0.5).clamp(0.0, 1.0))
         return x0, eps
 
-    # ---------- backbone overrides ----------
-
     def grad_scale(self, M_t):
         """Raw likelihood gradient, unscaled, as CGOptimizer's formula expects.
 
-        The 2/B mean-loss factor the base class applies is a gradient-descent
-        convention. CG solves a proximal system instead, and its right hand
+        The 2/B factor of the mean loss that the base class applies is a
+        gradient descent convention. CG solves a proximal system instead, and its right hand
         side and its matvec have to share one gamma, so the gradient reaching
         it must be A_t^T(A_t x_t - y_t) itself.
         """
@@ -220,8 +178,6 @@ class DDSVideoAlgorithm(TSDAlgorithm):
         return 1.0
 
     def current_state(self):
-        # s = (θ, {φ_t}, {h_t}): θ is empty for DDS, φ_t is the CG-refined
-        # clean estimate x̂_t, h_t is the noisy diffusion state x_t^(τ_k).
         return SimpleNamespace(
             theta=self._optimizer.time_invariant_params,
             phi=self._optimizer.time_variant_params,
@@ -235,7 +191,7 @@ class DDSVideoAlgorithm(TSDAlgorithm):
         self.x.copy_(flat.view_as(self.x))
 
     def prior_map(self, t_list, state=None, requires_grad=False):
-        """Global Ψ: receives the active set, denoises those frames jointly."""
+        """Windowed Ψ, denoises the frames of one clip jointly."""
         del requires_grad
         state = state if state is not None else self.current_state()
         t_list = list(t_list)
@@ -246,23 +202,20 @@ class DDSVideoAlgorithm(TSDAlgorithm):
         tau, _ = self.time_pairs[k]
         x0, eps = self._denoise_video(h, tau)
         for i, t in enumerate(t_list):
-            state.phi[t][0].copy_(x0[i].detach())   # φ_t ← x̂_t; CG refines in place
+            state.phi[t][0].copy_(x0[i].detach())   # CG refines φ_t in place
         return {t: (x0[i], {"eps": eps[i]}) for i, t in enumerate(t_list)}
 
     def data_consistency_map(self, t, x_t, aux_t=None, state=None):
-        # Frame-wise Γ (base upstream/downstream_grads); carry eps through to
-        # hidden_step, which the base implementation would otherwise drop.
+        # The base Γ, passing eps on to hidden_step.
         result = super().data_consistency_map(t, x_t, aux_t, state)
         result["eps"] = aux_t["eps"] if aux_t is not None else None
         return result
 
     def hidden_step(self, state, frame_results):
-        """DDIM: advance h_t = x_t^(τ_k) → x_t^(τ_{k+1}) for every active frame.
+        """Advance h_t of every active frame by one DDIM step.
 
-        Each frame draws its own independent noise, like any single-image
-        sampler's own (C,H,W) draw.  Ψ's cross-frame attention already supplies
-        the temporal coupling, so frames don't additionally need to share a
-        noise realization.
+        Each frame draws its own noise. The model already couples the frames of
+        a clip, so they need not share a noise draw.
         """
         for t, result in frame_results.items():
             k = int(self.frame_clock[t])
