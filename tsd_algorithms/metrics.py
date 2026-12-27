@@ -7,9 +7,15 @@ range for the whole sequence, the ground truth max minus min, so that frames
 are comparable. parameter_metrics compares the optimized parameters, the per
 frame φ_t and the shared θ, with their ground truth. Both return plain dicts of
 floats and lists.
+
+Without a ground truth, a reconstruction can be checked on measured views that
+were left out of the fit. heldout_split chooses them, relative_residuals
+compares the frames with the measurements, and heldout_curve follows a solver
+over its iterations and suggests how many to run.
 """
 
 import numpy as np
+import torch
 from skimage.metrics import structural_similarity
 
 
@@ -110,4 +116,58 @@ def parameter_metrics(algo, phi_gt=None, theta_gt=None):
         out["theta_rmse"] = rmse(theta, theta_gt)
         out["theta_psnr"] = psnr(theta, theta_gt)
 
+    return out
+
+
+def heldout_split(n_views, bin_size, interleaved=False):
+    """Hold out one view of every bin. Returns the positions of the fitted and
+    of the held out views in the acquisition.
+
+    Rebin the fitted views to bin_size - 1 with the same interleaved setting,
+    and leave the held out views at one view per bin. Held out view t then
+    belongs to frame t. With bin_size 1 there is no view to spare, and nothing
+    is held out.
+    """
+    if n_views % bin_size:
+        raise ValueError(f"{n_views} views do not split evenly into bins of {bin_size}.")
+    views = np.arange(n_views)
+    if bin_size == 1:
+        return views, views[:0]
+    n_bins = n_views // bin_size
+    heldout = views[-n_bins:] if interleaved else views[bin_size - 1::bin_size]
+    return np.setdiff1d(views, heldout), heldout
+
+
+def relative_residuals(A, x, y):
+    """||A_t x_t - y_t|| / ||y_t|| of every frame, as an array of length T.
+
+    x and y are indexable per frame, stacked tensors or arrays, or DynamicData.
+    """
+    out = []
+    with torch.no_grad():
+        for t in range(A.num_bins):
+            device = A.device_for(t)
+            y_t = torch.as_tensor(y[t]).to(device)
+            Ax_t = A[t](torch.as_tensor(x[t]).to(device))
+            out.append((torch.linalg.norm(Ax_t - y_t) / torch.linalg.norm(y_t)).item())
+    return np.array(out)
+
+
+def heldout_curve(solver, A_heldout, y_heldout, n_iter, every):
+    """Run a fresh solver for n_iter steps and record the mean relative residual
+    on the fitted and the held out views every `every` steps.
+
+    Returns both curves and best_iteration, the step with the lowest held out
+    residual. Not for diffusion samplers, their schedule fixes the steps.
+    """
+    out = {"iterations": [], "fitted": [], "heldout": []}
+    done = 0
+    while done < n_iter:
+        steps = min(every, n_iter - done)
+        x, _ = solver.run(steps)
+        done += steps
+        out["iterations"].append(done)
+        out["fitted"].append(float(relative_residuals(solver._A, x, solver._y).mean()))
+        out["heldout"].append(float(relative_residuals(A_heldout, x, y_heldout).mean()))
+    out["best_iteration"] = out["iterations"][int(np.argmin(out["heldout"]))]
     return out

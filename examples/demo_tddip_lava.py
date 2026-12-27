@@ -29,20 +29,13 @@ import torch
 
 import tomosipo_dynamic as tsd
 from tsd_algorithms.datasets import lavalamp
+from tsd_algorithms.metrics import heldout_split, relative_residuals
 from tsd_algorithms.tddip import load_config, tddip
 from tsd_algorithms.viz import to_zarr
 
 BIN_SIZES = [1, 5, 20, 60, 180]
 RECON_SHAPE = (256, 256, 256)
 TARGET_VIEW = 229   # 9.16 s into the window, saved at full resolution
-
-
-def split_views(n_views, b):
-    """Hold out the last view of every bin. Returns the fitted and the held out views."""
-    if b == 1:
-        return np.arange(n_views), np.arange(0)
-    heldout = np.arange(b - 1, n_views, b)
-    return np.setdiff1d(np.arange(n_views), heldout), heldout
 
 
 def operator(path, views, bin_size, devices):
@@ -53,18 +46,8 @@ def operator(path, views, bin_size, devices):
     return tsd.dynamicoperator(vg, y.geometry, devices=devices), y
 
 
-def residuals(A, x, y):
-    """||A_t x_t - y_t|| / ||y_t|| for every frame."""
-    out = []
-    for t in range(A.num_bins):
-        Ax = A[t](x[t].to(A.device_for(t)))
-        y_t = y[t].to(Ax.device)
-        out.append((torch.linalg.norm(Ax - y_t) / torch.linalg.norm(y_t)).item())
-    return np.array(out)
-
-
 def run(path, b, n_iter, devices, target_time, out_dir):
-    fit, heldout = split_views(360, b)
+    fit, heldout = heldout_split(360, b)
     A, y = operator(path, fit, max(b - 1, 1), devices)
 
     # A decoder that fits a 256^3 frame on one 11 GB GPU.
@@ -81,12 +64,12 @@ def run(path, b, n_iter, devices, target_time, out_dir):
 
     d = out_dir / f"bin{b:03d}"
     d.mkdir(parents=True, exist_ok=True)
-    fitted = residuals(A, x, y)
+    fitted = relative_residuals(A, x, y)
     np.savetxt(d / "data_consistency.csv", fitted)
     held = np.array([np.nan])
     if b > 1:
         A_held, y_held = operator(path, heldout, 1, devices)
-        held = residuals(A_held, x, y_held)
+        held = relative_residuals(A_held, x, y_held)
         np.savetxt(d / "heldout_error.csv", held)
     t = y.geometry.time_to_index(target_time)
     np.save(d / f"recon_frame{t}.npy", x[t].detach().cpu().numpy())
