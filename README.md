@@ -28,6 +28,31 @@ If you use `tomosipo_dynamic` and `tsd_algorithms` in scientific publications, w
 }
 ```
 
+## Installation
+
+`tsd_algorithms` requires a CUDA GPU and builds on `tomosipo_dynamic`. Install the ASTRA-Toolbox, tomosipo 0.7.0, which is available as a git tag only, and `tomosipo_dynamic` before `tsd_algorithms`:
+
+```
+pip install astra-toolbox==2.5.0
+pip install git+https://github.com/ahendriksen/tomosipo.git@v0.7.0
+pip install git+https://github.com/ezdetum/tomosipo_dynamic.git
+pip install git+https://github.com/ezdetum/tsd_algorithms.git
+```
+
+This also installs PyTorch, NumPy below version 2, PyYAML, h5py and scikit-image. The video prior of DDS-video ships with the package. The montages, the Zarr export and the napari viewer of `tsd_algorithms.viz` need the `viz` extra:
+
+```
+pip install "tsd_algorithms[viz] @ git+https://github.com/ezdetum/tsd_algorithms.git"
+```
+
+The ImWIP motion model in [examples/motion_imwip.py](examples/motion_imwip.py) and the walnut movie script [examples/make_walnut_motion.py](examples/make_walnut_motion.py) need ImWIP, which is not on PyPI:
+
+```
+pip install git+https://github.com/RendersJens/ImWIP.git
+```
+
+Tested with ASTRA-Toolbox 2.5.0, tomosipo 0.7.0, PyTorch 2.2.0 under CUDA 11.8, NumPy 1.26.4 and Python 3.12.
+
 ## Usage
 
 ```python

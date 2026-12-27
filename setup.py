@@ -27,12 +27,10 @@ setup(
         # numpy 2. See environment_minimal.yml.
         "numpy<2",
         "PyYAML",
+        "h5py",           # tsd_algorithms.datasets
         "scikit-image",   # psnr/ssim in tsd_algorithms.metrics
     ],
     extras_require={
-        # Only for the ImWIP motion model of SAMCIRT in examples/motion_imwip.py,
-        # the package itself does not use it.
-        "imwip": ["imwip"],
         # tsd_algorithms.viz exports reconstructions for interactive inspection.
         "viz": ["matplotlib", "zarr<3", "dask", "napari"],
     },
