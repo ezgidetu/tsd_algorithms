@@ -4,7 +4,7 @@
 
 TD-DIP on 360 measured cone-beam views of the LavaLamp dataset, in real time beside a video of the experiment. Each column bins the same views into a different number of frames $T$ with one `rebin` call, $b$ being the views per frame. The bar under each rendering marks the part of the 14.4 s scan the current frame stands for. Renderings follow the video camera, slices stay fixed to the rotating lamp. The detector sees only the top of the lower wax blob, so it looks smaller than in the video.
 
-[tsd_algorithms](https://github.com/ezdetum/tsd_algorithms) is a modular framework for developing dynamic CT reconstruction algorithms on top of [tomosipo_dynamic](https://github.com/ezdetum/tomosipo_dynamic). A method fills in a prior map and a data update, and the backbone provides frame batching, multi-GPU execution, regularizers and checkpointing. The framework is described in [TomosipoDynamic: A native and unifying algorithm development framework for realistic dynamic CT reconstruction](https://arxiv.org/abs/2612.13229).
+[tsd_algorithms](https://github.com/ezgidetu/tsd_algorithms) is a modular framework for developing dynamic CT reconstruction algorithms on top of [tomosipo_dynamic](https://github.com/ezgidetu/tomosipo_dynamic). A method fills in a prior map and a data update, and the backbone provides frame batching, multi-GPU execution, regularizers and checkpointing. The framework is described in [TomosipoDynamic: A native and unifying algorithm development framework for realistic dynamic CT reconstruction](https://arxiv.org/abs/2612.13229).
 
 Current algorithms:
 
@@ -35,14 +35,14 @@ If you use `tomosipo_dynamic` and `tsd_algorithms` in scientific publications, w
 ```
 pip install astra-toolbox==2.5.0
 pip install git+https://github.com/ahendriksen/tomosipo.git@v0.7.0
-pip install git+https://github.com/ezdetum/tomosipo_dynamic.git
-pip install git+https://github.com/ezdetum/tsd_algorithms.git
+pip install git+https://github.com/ezgidetu/tomosipo_dynamic.git
+pip install git+https://github.com/ezgidetu/tsd_algorithms.git
 ```
 
 This also installs PyTorch, NumPy below version 2, PyYAML, h5py and scikit-image. The video prior of DDS-video ships with the package. The montages, the Zarr export and the napari viewer of `tsd_algorithms.viz` need the `viz` extra:
 
 ```
-pip install "tsd_algorithms[viz] @ git+https://github.com/ezdetum/tsd_algorithms.git"
+pip install "tsd_algorithms[viz] @ git+https://github.com/ezgidetu/tsd_algorithms.git"
 ```
 
 The ImWIP motion model in [examples/motion_imwip.py](examples/motion_imwip.py) and the walnut movie script [examples/make_walnut_motion.py](examples/make_walnut_motion.py) need ImWIP, which is not on PyPI:

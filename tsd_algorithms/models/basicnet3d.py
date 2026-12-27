@@ -3,6 +3,14 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+# This code is adapted from:
+# Source: https://github.com/jaejun-yoo/TDDIP/
+# Original file: models/basicnet2.py
+# License: Creative Commons BY-NC 4.0 License
+# https://creativecommons.org/licenses/by-nc/4.0/
+# Changes: 3D convolutions and upsampling, a separate upsampling factor per axis,
+# no normalization layers, and a center crop to target_shape.
+
 
 # ---------- small utils ----------
 
