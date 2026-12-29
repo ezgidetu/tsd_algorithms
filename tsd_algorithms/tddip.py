@@ -37,8 +37,8 @@ class TDDIPAlgorithm(TSDAlgorithm):
     parameters, and there is no hidden state."""
 
     def __init__(self, A, y, model, config):
-        if config.ndim not in (2, 3):
-            raise ValueError(f"Unsupported ndim={config.ndim}, expected 2 or 3.")
+        if config.ndim != 3:
+            raise ValueError(f"Unsupported ndim={config.ndim}, expected 3.")
         self.config = config
         self.latent_dim = config.latent_dim
         self.device = torch.device(config.device)
@@ -56,12 +56,8 @@ class TDDIPAlgorithm(TSDAlgorithm):
 
         # G_W is a mapping network from z_t to a style volume, followed by a
         # convolutional decoder.
-        if config.ndim == 2:
-            self.mapping_net = model.MappingNet(config).to(self.device)
-            self.image_net   = model.Net(config).to(self.device)
-        else:
-            self.mapping_net = model.MappingNet3D(config).to(self.device)
-            self.image_net   = model.Net3D(config).to(self.device)
+        self.mapping_net = model.MappingNet3D(config).to(self.device)
+        self.image_net   = model.Net3D(config).to(self.device)
 
         net_params = list(self.mapping_net.parameters()) + list(self.image_net.parameters())
         optimizer = AdamOptimizer(net_params, torch.optim.Adam(net_params, lr=config.lr))
@@ -70,15 +66,13 @@ class TDDIPAlgorithm(TSDAlgorithm):
 
     def prior_map(self, t, state=None, requires_grad=False):
         S = self.config.style_size
-        style = self.mapping_net(self.z[t]).view(1, 1, *[S] * self.config.ndim)
+        style = self.mapping_net(self.z[t]).view(1, 1, S, S, S)
 
-        x_t = self.image_net(style).squeeze(0)
+        x_t = self.image_net(style).squeeze(0).squeeze(0)   # drop the batch and channel axes
         if requires_grad:
             x_t.requires_grad_(True)
         else:
             x_t = x_t.detach()
-
-        x_t = x_t.squeeze(0) if self.config.ndim == 3 else x_t   # drop the channel axis
         return x_t, None
 
     def downstream_grads(self, x_t, grad_x_t, t):
