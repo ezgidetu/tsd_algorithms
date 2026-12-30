@@ -4,7 +4,7 @@
 
 TD-DIP on 360 measured cone-beam views of the LavaLamp dataset, in real time beside a video of the experiment. Each column bins the same views into a different number of frames $T$ with one `rebin` call, $b$ being the views per frame. The bar under each rendering marks the part of the 14.4 s scan the current frame stands for. Renderings follow the video camera, slices stay fixed to the rotating lamp. The detector sees only the top of the lower wax blob, so it looks smaller than in the video.
 
-[tsd_algorithms](https://github.com/ezgidetu/tsd_algorithms) is a modular framework for developing dynamic CT reconstruction algorithms on top of [tomosipo_dynamic](https://github.com/ezgidetu/tomosipo_dynamic). A method fills in a prior map and a data update, and the backbone provides frame batching, multi-GPU execution, regularizers and checkpointing. The framework is described in [TomosipoDynamic: A native and unifying algorithm development framework for realistic dynamic CT reconstruction](https://arxiv.org/abs/2612.13229).
+[tsd_algorithms](https://github.com/ezgidetu/tsd_algorithms) is a modular framework for developing dynamic CT reconstruction algorithms on top of [tomosipo_dynamic](https://github.com/ezgidetu/tomosipo_dynamic). A method fills in a prior map and a data update, and the backbone provides frame batching, multi-GPU execution, regularizers, and checkpointing. The framework is described in [TomosipoDynamic: A native and unifying algorithm development framework for realistic dynamic CT reconstruction](https://arxiv.org/abs/2612.13229).
 
 Current algorithms:
 
